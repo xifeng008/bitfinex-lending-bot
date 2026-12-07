@@ -1,5 +1,5 @@
 {
-  "_說明": "所有利率单位都是「每日利率 %」。0.02 = 0.02%/日,约年化 7.3%。定价锚定「全市场实际成交价」:分别看 2 天期与 7 天期市场最近 band_hours 小时的成交利率分布;新资金默认(fast_fill_share=0)挂到目标价较高的市场(通常 7 天)以追求更高年化,目标价绝不超过该市场成交带最高价。挂单刚送出时挂在第 start_percentile 分位,随时间线性降到第 floor_percentile 分位(decay_minutes 分钟降完),阶梯 rung_spread_percentile 让后续笔往更低分位错开,偏高就撤单重挂;长天期挂单闲置超过 switch_to_short_after_minutes 则改挂短天期回收。天期硬性上限 7 天(程序写死,max_period_days 设更大也会被压回),2 天期市场的单只有利率达「近一周尖峰」(spike_percentile 分位)才锁满上限天期。",
+  "_說明": "所有利率单位都是「每日利率 %」。0.02 = 0.02%/日,约年化 7.3%。定价锚定「全市场实际成交价」:分别看 2 天期与 7 天期市场最近 band_hours 小时的成交利率分布;新资金默认(fast_fill_share=0)挂到目标价较高的市场(通常 7 天)以追求更高年化,目标价绝不超过该市场成交带最高价。挂单刚送出时挂在第 start_percentile 分位,随时间线性降到第 floor_percentile 分位(decay_minutes 分钟降完),阶梯 rung_spread_percentile 让后续笔往更低分位错开,偏高就撤单重挂;switch_to_short_after_minutes<=0 时不把未成交的长天期单改挂到更便宜的短天期市场(避免为成交故意降年化);>0 才在闲置超过该分钟数后切换。天期硬性上限 7 天(程序写死,max_period_days 设更大也会被压回),2 天期市场的单只有利率达「近一周尖峰」(spike_percentile 分位)才锁满上限天期。",
   "paused": false,
   "loop_interval_seconds": 60,
   "publish_every_minutes": 2,
@@ -11,8 +11,11 @@
       "num_ladder_steps": 4,
       "rung_spread_percentile": 5,
       "fast_fill_share": 0,
-      "switch_to_short_after_minutes": 45,
-      "markets": [2, 7],
+      "switch_to_short_after_minutes": 0,
+      "markets": [
+        2,
+        7
+      ],
       "band_hours": 4,
       "start_percentile": 80,
       "floor_percentile": 40,
@@ -33,8 +36,11 @@
       "num_ladder_steps": 4,
       "rung_spread_percentile": 5,
       "fast_fill_share": 0,
-      "switch_to_short_after_minutes": 45,
-      "markets": [2, 7],
+      "switch_to_short_after_minutes": 0,
+      "markets": [
+        2,
+        7
+      ],
       "band_hours": 4,
       "start_percentile": 80,
       "floor_percentile": 40,
