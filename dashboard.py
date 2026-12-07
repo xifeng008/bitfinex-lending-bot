@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""本机看板入口:委托给 lending.dashboard。"""
+"""本机看板的兼容入口:委托给 lending.dashboard。
+
+本机推荐在仓库根目录执行:
+    PYTHONPATH=src python -m lending.dashboard
+"""
 from __future__ import annotations
 
 import sys
