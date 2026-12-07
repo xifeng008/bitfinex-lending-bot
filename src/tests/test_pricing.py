@@ -66,11 +66,12 @@ def test_target_rate_respects_floor_and_rungs():
     rates = sorted(0.01 + i * 0.001 for i in range(100))  # 0.010 .. 0.109
     assert abs(target_rate(rates, CFG, 0) - 0.09) < 1e-9        # 第 80 分位
     assert abs(target_rate(rates, CFG, 90) - 0.05) < 1e-9       # 衰减到第 40 分位
-    # 地板:成交带够高时抬到 min_daily;带最高价低于地板时仍不超过 tape
+    # 地板在成交带封顶之后再套:带够高时抬到 min_daily
     floor_cfg = dict(CFG, start_percentile=0, floor_percentile=0, rung_spread_percentile=0,
                      min_daily_rate_pct=0.025)
     assert abs(target_rate([0.01, 0.02, 0.03, 0.04, 0.05], floor_cfg, 0) - 0.025) < 1e-9
-    assert target_rate([0.001], CFG, 0) == 0.001                 # 不超过 tape
+    # 带最高价低于地板时仍按下限挂出,不以更低利率成交
+    assert target_rate([0.001], dict(CFG, min_daily_rate_pct=0.01), 0) == 0.01
     # 向下阶梯:后续 rung 分位更低、利率更低,更好成交(~80/75/70/65)
     assert target_rate(rates, CFG, 0, rung=1) < target_rate(rates, CFG, 0, rung=0)
     assert abs(target_rate(rates, CFG, 0, rung=1) - 0.085) < 1e-9  # 75 分位
@@ -83,13 +84,21 @@ def test_target_rate_respects_floor_and_rungs():
     assert target_rate(rates, cfg0, 0, rung=3) == target_rate(rates, cfg0, 0, rung=0)
 
 
-def test_target_rate_never_exceeds_band_high():
-    # 成交带最高 0.0376;就算分位算得更高/地板更高,也不能挂过 tape
+def test_target_rate_floor_applied_after_tape_cap():
+    # 分位先封顶在成交带最高价,再与 min_daily 取较高者
     rates = [0.0350, 0.0360, 0.0370, 0.0376]
-    cfg = dict(CFG, start_percentile=99, min_daily_rate_pct=0.04)
+    # 分位高于带顶、且下限低于带顶:不能挂过 tape
+    cfg = dict(CFG, start_percentile=99, min_daily_rate_pct=0.01)
     assert target_rate(rates, cfg, 0) == 0.0376
-    # 无成交带时仍可回落到地板(呼叫端通常会先跳过空带)
-    assert target_rate([], dict(CFG, min_daily_rate_pct=0.01), 0) == 0.01
+    # 成交带最高价低于下限:仍按 11% 到手年化对应的日利率挂出
+    floor = 0.03545
+    weak = [0.0300, 0.0320, 0.0330, 0.0340]
+    assert target_rate(weak, dict(CFG, start_percentile=80, min_daily_rate_pct=floor), 0) == floor
+    assert target_rate(weak, dict(CFG, start_percentile=99, min_daily_rate_pct=floor), 0) == floor
+    # 衰减到 floor_percentile 后也不跌破下限
+    assert target_rate(rates, dict(CFG, min_daily_rate_pct=floor), 90) >= floor
+    # 无成交带时仍回落到地板(呼叫端通常会先跳过空带)
+    assert target_rate([], dict(CFG, min_daily_rate_pct=floor), 0) == floor
 
 
 def test_split_amount_never_exceeds_available_and_no_dust():

@@ -53,7 +53,8 @@ def target_rate(rates: list[float], cfg: dict, age_minutes: float, rung: int = 0
 
     rung_spread_percentile 为非负「向下」分位间距:后续阶梯比起始分位更低、更好成交,
     并夹在 [floor_percentile, 99]。例如 start=80、spread=5、floor=40 → 约 80/75/70/65。
-    最终利率绝不超过该市场成交带的最高价(max(rates)),同时仍尊重 min_daily_rate_pct。
+    先取分位目标并封顶在该市场成交带最高价(max(rates)),再与 min_daily_rate_pct 取较高者。
+    这样弱成交带不会把挂单压到到手年化下限以下;带最高价低于下限时仍按下限挂出。
     """
     floor_q = float(cfg.get("floor_percentile", 40))
     q = decayed_percentile(float(cfg.get("start_percentile", 80)),
@@ -61,10 +62,10 @@ def target_rate(rates: list[float], cfg: dict, age_minutes: float, rung: int = 0
                            float(cfg.get("decay_minutes", 90)), age_minutes)
     spread = max(0.0, float(cfg.get("rung_spread_percentile", 0)))
     q = max(floor_q, min(99.0, q - rung * spread))
-    rate = max(percentile(rates, q), float(cfg.get("min_daily_rate_pct", 0.0)))
+    rate = percentile(rates, q)
     if rates:
         rate = min(rate, max(rates))
-    return rate
+    return max(rate, float(cfg.get("min_daily_rate_pct", 0.0)))
 
 
 def split_amount(available: float, cfg: dict) -> list[float]:
