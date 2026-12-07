@@ -66,12 +66,12 @@ def test_target_rate_respects_floor_and_rungs():
     rates = sorted(0.01 + i * 0.001 for i in range(100))  # 0.010 .. 0.109
     assert abs(target_rate(rates, CFG, 0) - 0.09) < 1e-9        # 第 80 分位
     assert abs(target_rate(rates, CFG, 90) - 0.05) < 1e-9       # 衰减到第 40 分位
-    # 地板先抬价,再被成交带最高价封顶:带够高时抬到 min_daily
+    # 分位先封顶在成交带,再套 min_daily:带够高时抬到下限
     floor_cfg = dict(CFG, start_percentile=0, floor_percentile=0, rung_spread_percentile=0,
                      min_daily_rate_pct=0.025)
     assert abs(target_rate([0.01, 0.02, 0.03, 0.04, 0.05], floor_cfg, 0) - 0.025) < 1e-9
-    # 带最高价低于 min_daily 时跟市,不把单挂在更高的下限上等
-    assert target_rate([0.001], dict(CFG, min_daily_rate_pct=0.01), 0) == 0.001
+    # 带最高价低于 min_daily 时仍按用户下限挂出
+    assert target_rate([0.001], dict(CFG, min_daily_rate_pct=0.01), 0) == 0.01
     # 向下阶梯:后续 rung 分位更低、利率更低,更好成交(~80/75/70/65)
     assert target_rate(rates, CFG, 0, rung=1) < target_rate(rates, CFG, 0, rung=0)
     assert abs(target_rate(rates, CFG, 0, rung=1) - 0.085) < 1e-9  # 75 分位
@@ -84,21 +84,23 @@ def test_target_rate_respects_floor_and_rungs():
     assert target_rate(rates, cfg0, 0, rung=3) == target_rate(rates, cfg0, 0, rung=0)
 
 
-def test_target_rate_tape_high_wins_over_min_daily():
-    # 分位 → max(..., min_daily) → 最后封顶在成交带最高价
-    rates = [0.0350, 0.0360, 0.0370, 0.0376]
-    # 分位或下限高于带顶:不能挂过 tape
-    cfg = dict(CFG, start_percentile=99, min_daily_rate_pct=0.04)
-    assert target_rate(rates, cfg, 0) == 0.0376
-    # 弱成交带低于 0.03545(约 11% 到手年化):跟市挂在带顶,不闲置在更高价
-    floor = 0.03545
-    weak = [0.0300, 0.0320, 0.0330, 0.0340]
-    assert target_rate(weak, dict(CFG, start_percentile=80, min_daily_rate_pct=floor), 0) == 0.0340
-    assert target_rate(weak, dict(CFG, start_percentile=99, min_daily_rate_pct=floor), 0) == 0.0340
-    # 带顶高于下限、但衰减后的分位低于下限:抬到 min_daily,仍不超过带顶
-    mid = [0.0300, 0.0310, 0.0370, 0.0380]
+def test_target_rate_user_floor_applied_after_tape_cap():
+    # 分位 → 封顶在成交带最高价 → 再与 min_daily 取较高者
+    # 弱带(最高 0.020)低于用户下限 0.03:按 0.03 挂出
+    weak = [0.0170, 0.0190, 0.0197, 0.0200]
+    floor = 0.03
+    assert target_rate(weak, dict(CFG, start_percentile=90, min_daily_rate_pct=floor), 0) == floor
+    assert target_rate(weak, dict(CFG, start_percentile=99, min_daily_rate_pct=floor), 0) == floor
+    # 强带(最高 0.0376)高于下限:跟市,不卡在 0.03
+    strong = [0.0350, 0.0360, 0.0370, 0.0376]
+    cfg = dict(CFG, start_percentile=90, min_daily_rate_pct=floor)
+    posted = target_rate(strong, cfg, 0)
+    assert posted > floor
+    assert posted <= 0.0376
+    # 衰减后分位落到下限以下、但带顶仍更高:托在 0.03,同时不强行压回带内更低价
+    mid = [0.0200, 0.0210, 0.0370, 0.0376]
     assert abs(target_rate(mid, dict(CFG, min_daily_rate_pct=floor), 90) - floor) < 1e-9
-    # 无成交带时仍回落到 min_daily(呼叫端通常会先跳过空带)
+    # 无成交带时仍回落到下限(呼叫端通常会先跳过空带)
     assert target_rate([], dict(CFG, min_daily_rate_pct=floor), 0) == floor
 
 
