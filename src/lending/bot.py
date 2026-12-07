@@ -7,7 +7,7 @@
      a. 抓全市场最近几小时的实际成交,分别整理出 2 天期与 7 天期的成交利率分布
      b. 已挂未成交的单:依「挂了多久」把目标价从高分位往低分位递减,偏高就撤单重挂
      c. 读取 funding 钱包可用余额;零头不足最小挂单额时,撤回最新一笔挂单并入
-     d. 新资金拆成多笔,每笔在 2 天期 / 7 天期两个市场中挑目标价较高的挂出
+     d. 新资金拆成多笔,默认挑目标价较高的市场;长天期闲置过久则改挂短天期
   3. 任一币别失败以非零状态码结束,让 GitHub Actions 显示红灯
 
 挂单天期硬性上限 MAX_PERIOD_DAYS(7 天),config 设更大也会被压回来,确保资金流动性。
@@ -57,6 +57,8 @@ from lending.pricing import (
     pick_period,
     plan_new_offers,
     remember_bands,
+    short_market,
+    should_switch_to_short,
     split_amount,
     target_rate,
 )
@@ -210,26 +212,38 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
             for p, r in sorted(bands.items()) if r)
         log(f"{currency}: 成交带({src}) {desc};尖峰锁仓门槛 {spike:.4f}%/日")
 
-    # 1. 既有挂单:依年龄递减目标价,偏高就撤单重挂(新单继承年龄)
+    # 1. 既有挂单:依年龄递减目标价,偏高就撤单重挂(新单继承年龄);
+    #    长天期闲置超过 switch_to_short_after_minutes 则改挂短天期回收。
     #    成交 API 失败时不做向下重挂,避免把挂单砸到订单簿最低价。
+    #    市场切换与利率重挂共用一次 cancel/submit,避免双撤。
     tol = float(cfg.get("reprice_tolerance_pct", 0.5)) / 100
     repriced: set[int] = set()
     for offer in (offers if bands_mode == "fresh" else []):
         oid = int(offer[O_ID])
         born = OFFER_BORN.setdefault(oid, float(offer[O_MTS_CREATED]))
         market = OFFER_MARKET.get(oid, MAX_PERIOD_DAYS if int(offer[O_PERIOD]) >= MAX_PERIOD_DAYS else MIN_PERIOD_DAYS)
+        age_min = (now_ms - born) / 60_000
+        switch = should_switch_to_short(age_min, market, bands, cfg)
+        if switch:
+            short = short_market(bands)
+            if short is None:
+                continue
+            market = short
         rates = bands.get(market) or bands.get(MIN_PERIOD_DAYS) or []
         if not rates:
             continue
-        age_min = (now_ms - born) / 60_000
         target = target_rate(rates, cfg, age_min)
         rate_now = float(offer[O_RATE]) * 100
-        if rate_now <= target * (1 + tol):
+        if not switch and rate_now <= target * (1 + tol):
             continue
         amount = abs(float(offer[O_AMOUNT]))
         period = pick_period(target, market, spike, cfg)
         if amount < float(cfg.get("min_offer_size", 150)):  # 部分成交剩的零头,收回并入新资金
             log(f"{currency}: 收回 #{oid} — 剩 {amount:.2f} 不足最小额,并入可用资金重挂")
+        elif switch:
+            log(f"{currency}: 改挂短天期 #{oid} — {amount:.2f} 已挂 {age_min:.0f} 分钟,"
+                f"{rate_now:.4f} → {target:.4f}%/日 (APR {target * 365:.1f}%),{period} 天"
+                f"(依 {market} 天期市场)")
         else:
             log(f"{currency}: 重挂 #{oid} — {amount:.2f} 已挂 {age_min:.0f} 分钟,"
                 f"{rate_now:.4f} → {target:.4f}%/日 (APR {target * 365:.1f}%),{period} 天")
