@@ -246,22 +246,39 @@ def close_unused_loans_below_floor(client: Bitfinex, symbol: str, currency: str,
     except Exception as exc:  # noqa: BLE001
         log(f"{currency}: 读取未使用贷款失败,本轮不收回 — {exc}")
         return 0
-    closed = 0
-    for loan in loans or []:
+    if not isinstance(loans, list):
+        log(f"{currency}: 未使用贷款回传格式异常({type(loans).__name__}),本轮不收回")
+        return 0
+    to_close = []
+    for loan in loans:
+        if not isinstance(loan, list):
+            continue
         try:
             oid = int(loan[C_ID])
             rate_pct = float(loan[C_RATE] or 0) * 100
             amount = abs(float(loan[C_AMOUNT] or 0))
             period = int(loan[C_PERIOD] or 0)
+            side = int(loan[2]) if len(loan) > 2 and loan[2] is not None else 1
         except (TypeError, ValueError, IndexError):
             continue
-        if not should_close_unused_loan(used=False, rate_pct=rate_pct, floor_pct=floor):
+        # side: 1=放贷方, 0=同时是借贷方; -1=借款方(不该动)
+        if side < 0:
             continue
+        if should_close_unused_loan(used=False, rate_pct=rate_pct, floor_pct=floor):
+            to_close.append((oid, rate_pct, amount, period))
+    log(f"{currency}: 未使用贷款 {len(loans)} 笔,其中 {len(to_close)} 笔低于下限 {floor:.4f}%/日,将收回后按 7 天重挂")
+    closed = 0
+    for oid, rate_pct, amount, period in to_close:
         log(f"{currency}: 收回未使用贷款 #{oid} — {amount:.2f} @ {rate_pct:.4f}%/日,{period} 天"
-            f"(低于下限 {floor:.4f}%/日,将按 7 天重挂)")
+            f"(低于下限 {floor:.4f}%/日)")
         if not dry_run:
             try:
-                client.auth("auth/w/funding/close", {"id": oid})
+                resp = client.auth("auth/w/funding/close", {"id": oid})
+                status = resp[6] if isinstance(resp, list) and len(resp) > 6 else None
+                text = resp[7] if isinstance(resp, list) and len(resp) > 7 else resp
+                if status != "SUCCESS":
+                    log(f"{currency}: 收回未使用贷款 #{oid} 失败 — {status}: {text}")
+                    continue
                 time.sleep(1)
             except Exception as exc:  # noqa: BLE001 — 单笔失败不阻断其余
                 log(f"{currency}: 收回未使用贷款 #{oid} 失败 — {exc}")
