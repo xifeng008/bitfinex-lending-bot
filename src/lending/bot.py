@@ -64,6 +64,7 @@ from lending.pricing import (
     remember_bands,
     short_market,
     restore_long_market,
+    should_close_unused_loan,
     should_switch_to_short,
     split_amount,
     target_rate,
@@ -224,6 +225,46 @@ def submit_offer(client: Bitfinex, symbol: str, amount: float, rate_pct: float, 
     return new_id
 
 
+
+def close_unused_loans_below_floor(client: Bitfinex, symbol: str, currency: str,
+                                   cfg: dict, dry_run: bool) -> int:
+    """收回利率低于下限的未使用贷款,资金回到钱包后本轮按 7 天重挂。
+
+    只打 auth/r/funding/loans(未使用);不会去动 credits(已使用,包括长天期与
+    已借出的 7 天单)。
+    """
+    floor = float(cfg.get("min_daily_rate_pct", 0.0))
+    if floor <= 0:
+        return 0
+    try:
+        loans = client.auth(f"auth/r/funding/loans/{symbol}")
+    except Exception as exc:  # noqa: BLE001
+        log(f"{currency}: 读取未使用贷款失败,本轮不收回 — {exc}")
+        return 0
+    closed = 0
+    for loan in loans or []:
+        try:
+            oid = int(loan[C_ID])
+            rate_pct = float(loan[C_RATE] or 0) * 100
+            amount = abs(float(loan[C_AMOUNT] or 0))
+            period = int(loan[C_PERIOD] or 0)
+        except (TypeError, ValueError, IndexError):
+            continue
+        if not should_close_unused_loan(used=False, rate_pct=rate_pct, floor_pct=floor):
+            continue
+        log(f"{currency}: 收回未使用贷款 #{oid} — {amount:.2f} @ {rate_pct:.4f}%/日,{period} 天"
+            f"(低于下限 {floor:.4f}%/日,将按 7 天重挂)")
+        if not dry_run:
+            try:
+                client.auth("auth/w/funding/close", {"id": oid})
+                time.sleep(1)
+            except Exception as exc:  # noqa: BLE001 — 单笔失败不阻断其余
+                log(f"{currency}: 收回未使用贷款 #{oid} 失败 — {exc}")
+                continue
+        closed += 1
+    return closed
+
+
 def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
                  paused: bool = False, verbose: bool = True) -> None:
     symbol = f"f{currency}"
@@ -244,6 +285,10 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
         log(f"{currency}: ⏸ 挂单已暂停 — 本轮收回 {len(offers)} 笔挂单,不再挂新单。"
             f"已成交的放贷会依原本天期(最长 {MAX_PERIOD_DAYS} 天)自然到期回流")
         return
+
+    # 先收回低于下限的未使用贷款,让资金本轮就能按 7 天、按新下限重挂。
+    # 已使用的 credits 不会被这条路径碰到。
+    close_unused_loans_below_floor(client, symbol, currency, cfg, dry_run)
 
     fresh_bands, fills_by_period, book_asks = load_pricing_market(client, symbol, cfg)
     if fresh_bands is not None:

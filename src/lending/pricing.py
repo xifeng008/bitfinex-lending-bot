@@ -390,3 +390,9 @@ def offer_target(start_rate: float, age_minutes: float, clearing: float | None,
     frac = min(1.0, age_minutes / decay)
     return start_rate - (start_rate - dest) * frac
 
+def should_close_unused_loan(used: bool, rate_pct: float, floor_pct: float) -> bool:
+    """只有未使用且利率低于下限的贷款才收回;已使用(credits)一律不动。"""
+    if used:
+        return False
+    return float(rate_pct) + 1e-9 < float(floor_pct)
+

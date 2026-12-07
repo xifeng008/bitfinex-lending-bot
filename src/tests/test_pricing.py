@@ -230,11 +230,12 @@ from lending.pricing import (
     offer_target,
     parse_funding_book,
     period_fills,
+    should_close_unused_loan,
     solid_borrow_rate,
 )
 
 CLR = dict(CFG,
-    min_daily_rate_pct=0.03, start_percentile=90, floor_percentile=40,
+    min_daily_rate_pct=0.0322, start_percentile=90, floor_percentile=40,
     decay_minutes=90, switch_to_short_after_minutes=0, fast_fill_share=0,
     band_hours=1,
 )
@@ -252,11 +253,11 @@ def test_weak_tape_cannot_go_below_user_floor():
     fills, now = _fills([(0.0197, 3000, 3), (0.0200, 5000, 2), (0.0201, 2000, 1)])
     clearing = clearing_rate(fills, [], CLR, now_ms=now)
     assert clearing is not None and 0.0195 <= clearing <= 0.0202
-    assert destination_rate(clearing, CLR) == 0.03
-    assert offer_target(0.03, 0, clearing, CLR) == 0.03
-    assert offer_target(0.03, 90, clearing, CLR) == 0.03
+    assert abs(destination_rate(clearing, CLR) - 0.0322) < 1e-9
+    assert abs(offer_target(0.0322, 0, clearing, CLR) - 0.0322) < 1e-9
+    assert abs(offer_target(0.0322, 90, clearing, CLR) - 0.0322) < 1e-9
     plan = plan_new_offers(623, {2: [0.02], 7: [0.02]}, 0.05, CLR, clearing_by_market={7: clearing})
-    assert plan and all(market == 7 and period == 7 and rate == 0.03 for _, rate, period, market in plan)
+    assert plan and all(market == 7 and period == 7 and abs(rate - 0.0322) < 1e-9 for _, rate, period, market in plan)
 
 
 def test_strong_tape_above_floor_is_followed():
@@ -264,9 +265,9 @@ def test_strong_tape_above_floor_is_followed():
     clearing = clearing_rate(fills, [], CLR, now_ms=now)
     assert clearing is not None and clearing >= 0.0370
     dest = destination_rate(clearing, CLR)
-    assert dest >= 0.0370 and dest != 0.03
+    assert dest >= 0.0370 and dest > 0.0322
     # 新单跟市;由低位立刻上调
-    assert offer_target(0.03, 10, clearing, CLR) == dest
+    assert offer_target(0.0322, 10, clearing, CLR) == dest
     plan = plan_new_offers(623, {7: [0.036, 0.037, 0.0376]}, 0.05, CLR, clearing_by_market={7: clearing})
     assert all(rate == dest and market == 7 for _, rate, _, market in plan)
 
@@ -285,21 +286,22 @@ def test_stale_high_tail_ignored_after_break():
     assert high < 0.03
     clearing = clearing_rate(fills, [], CLR, now_ms=now)
     assert clearing <= 0.0202
-    assert destination_rate(clearing, CLR) == 0.03
+    assert abs(destination_rate(clearing, CLR) - 0.0322) < 1e-9
 
 
 def test_offers_decay_rather_than_instant_dump():
     clearing = 0.020
-    # 刚挂在 0.037 时不能一轮砍到 0.03
+    floor = 0.0322
+    # 刚挂在 0.037 时不能一轮砍到下限
     assert abs(offer_target(0.037, 0, clearing, CLR) - 0.037) < 1e-9
     mid = offer_target(0.037, 45, clearing, CLR)
-    assert abs(mid - (0.037 - (0.037 - 0.03) * 0.5)) < 1e-9
-    assert 0.033 < mid < 0.034
-    assert abs(offer_target(0.037, 90, clearing, CLR) - 0.03) < 1e-9
-    assert abs(offer_target(0.037, 180, clearing, CLR) - 0.03) < 1e-9
+    assert abs(mid - (0.037 - (0.037 - floor) * 0.5)) < 1e-9
+    assert 0.034 < mid < 0.035
+    assert abs(offer_target(0.037, 90, clearing, CLR) - floor) < 1e-9
+    assert abs(offer_target(0.037, 180, clearing, CLR) - floor) < 1e-9
     # 全过程不低于下限
     for age in (0, 1, 15, 45, 89, 90, 200):
-        assert offer_target(0.037, age, clearing, CLR) >= 0.03 - 1e-12
+        assert offer_target(0.037, age, clearing, CLR) >= floor - 1e-12
 
 
 def test_cheap_outlier_prints_do_not_set_clearing():
@@ -325,7 +327,7 @@ def test_cheap_outlier_prints_do_not_set_clearing():
 def test_plan_new_offers_stays_on_7d_when_switch_off():
     plan = plan_new_offers(2000, {2: [0.02, 0.021], 7: []}, 0.05, CLR,
                            clearing_by_market={7: 0.020})
-    assert plan and all(market == 7 and period == 7 and rate == 0.03 for _, rate, period, market in plan)
+    assert plan and all(market == 7 and period == 7 and abs(rate - 0.0322) < 1e-9 for _, rate, period, market in plan)
 
 
 def test_parse_funding_book_splits_bid_ask():
@@ -337,3 +339,17 @@ def test_parse_funding_book_splits_bid_ask():
     bids, asks = parse_funding_book(raw, 7)
     assert bids == [(0.0301, 16000)]
     assert asks[0][0] == 0.02 and asks[0][1] == 5000
+
+
+def test_should_close_only_unused_loans_below_floor():
+    floor = 0.0322
+    # 未使用的 0.03(含两笔 2 天)要收回,按新下限重挂 7 天
+    assert should_close_unused_loan(False, 0.03, floor) is True
+    assert should_close_unused_loan(False, 0.03219, floor) is True
+    # 已达到或超过下限的未使用贷款不动
+    assert should_close_unused_loan(False, 0.0322, floor) is False
+    assert should_close_unused_loan(False, 0.037, floor) is False
+    # 已使用的 credits 一律不动(120 天与 0.022317 的 7 天单)
+    assert should_close_unused_loan(True, 0.03066995890410959, floor) is False
+    assert should_close_unused_loan(True, 0.022317, floor) is False
+    assert should_close_unused_loan(True, 0.03, floor) is False
