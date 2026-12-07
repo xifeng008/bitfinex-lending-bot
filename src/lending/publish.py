@@ -19,8 +19,11 @@ DASHBOARD_PASSWORD 必须够长够乱(默认产生 20 字符随机字符串),否
 环境变数:BFX_API_KEY / BFX_API_SECRET / DASHBOARD_PASSWORD / BOT_EXIT / DRY_RUN
 可选:PAGES_DATA_URL(线上看板 data.json 地址,用来接续执行纪录)
 可选:BOT_CANCELLED=1 — 作业取消/SIGTERM 时不要把本轮记成失败
+可选:INCOMING_RUN_JSON 或 INCOMING_RUN_PATH — 长跑作业传入的最新执行纪录,与线上看板纪录合并
 """
 from __future__ import annotations
+
+from pathlib import Path
 
 import base64
 import json
@@ -72,28 +75,150 @@ def sync_pages_assets() -> None:
         shutil.copy2(src, dest)
 
 
+def live_slot_name(ms: int) -> str:
+    """UTC 分钟槽位名,例如 202612070954。"""
+    return time.strftime("%Y%m%d%H%M", time.gmtime(ms / 1000.0))
+
+
+def live_slot_names(ms: int, *, ahead: int = 3, behind: int = 0) -> list[str]:
+    """当前分钟及前后若干分钟的槽位名(UTC)。ahead 用于预写未来分钟,避免 404 被 CDN 缓存。"""
+    minute = 60_000
+    base = (int(ms) // minute) * minute
+    return [live_slot_name(base + i * minute) for i in range(-behind, ahead + 1)]
+
+
+def pages_base_url() -> str:
+    url = os.environ.get("PAGES_DATA_URL", DEFAULT_PAGES_DATA_URL).strip()
+    if not url:
+        return ""
+    if url.endswith("/data.json"):
+        return url[: -len("/data.json")]
+    return url.rsplit("/", 1)[0] if "/" in url else ""
+
+
+def merge_runs(*run_lists: list, limit: int = MAX_RUNS) -> list[dict]:
+    """按 ts_ms 合并执行纪录,同一时间戳保留 log 更完整的一笔,新到旧排列。"""
+    by_ts: dict[int, dict] = {}
+    for runs in run_lists:
+        for run in runs or []:
+            if not isinstance(run, dict):
+                continue
+            ts = run.get("ts_ms")
+            if ts is None:
+                continue
+            try:
+                key = int(ts)
+            except (TypeError, ValueError):
+                continue
+            prev = by_ts.get(key)
+            if prev is None or len(str(run.get("log") or "")) > len(str(prev.get("log") or "")):
+                by_ts[key] = dict(run)
+    return sorted(by_ts.values(), key=lambda r: int(r.get("ts_ms") or 0), reverse=True)[:limit]
+
+
+def combine_payloads(*payloads: dict) -> dict:
+    """采用 generated_ms 最新的快照,执行纪录取各来源的并集。"""
+    valid = [p for p in payloads if p]
+    if not valid:
+        return {}
+    newest = max(valid, key=lambda p: int(p.get("generated_ms") or 0))
+    out = dict(newest)
+    out["runs"] = merge_runs(*(p.get("runs") or [] for p in valid))
+    return out
+
+
+def fetch_json(url: str, timeout: int = 20) -> dict | None:
+    """抓 JSON。带 cache-bust 查询串;GitHub Pages CDN 可能忽略查询串,调用方应再试 live/ 槽位。"""
+    try:
+        resp = requests.get(
+            url,
+            timeout=timeout,
+            headers={"Cache-Control": "no-cache", "Pragma": "no-cache"},
+            params={"t": int(time.time() * 1000)},
+        )
+        if not resp.ok:
+            if resp.status_code != 404:
+                print(f"抓取 {url} HTTP {resp.status_code}")
+            return None
+        text = (resp.text or "").lstrip()
+        if not text.startswith("{") and not text.startswith("["):
+            print(f"抓取 {url} 不是 JSON")
+            return None
+        data = resp.json()
+        return data if isinstance(data, dict) else None
+    except Exception as exc:  # noqa: BLE001
+        print(f"抓取 {url} 失败: {exc}")
+        return None
+
+
+def incoming_run() -> dict | None:
+    """长跑作业经 workflow_dispatch 传入的最新一笔执行纪录。"""
+    raw = os.environ.get("INCOMING_RUN_JSON", "").strip()
+    path = os.environ.get("INCOMING_RUN_PATH", "").strip()
+    if path:
+        try:
+            raw = Path(path).read_text(encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001
+            print(f"读不到传入的执行纪录: {exc}")
+            return None
+    if not raw:
+        return None
+    try:
+        run = json.loads(raw)
+    except Exception as exc:  # noqa: BLE001
+        print(f"传入的执行纪录不是 JSON: {exc}")
+        return None
+    if not isinstance(run, dict) or run.get("ts_ms") is None:
+        print("传入的执行纪录缺少 ts_ms,忽略")
+        return None
+    return run
+
+
 def load_previous_payload() -> dict:
-    """读取上一版看板 payload:优先本地 dashboard/data.json,否则抓线上看板。"""
+    """读取上一版看板 payload:本地档、公开 data.json、以及按分钟分片 live/*.json 合并。
+
+    GitHub Pages CDN 对 data.json 固定 Cache-Control: max-age=600,且忽略查询串,
+    只抓 data.json 可能拿到最多 10 分钟前的执行纪录。按分钟命名的 live/ 槽位
+    10 分钟内不会复用,第一次请求是缓存未命中,用来接续纪录。
+    """
+    payloads: list[dict] = []
     if DATA_PATH.exists():
         try:
-            return json.loads(DATA_PATH.read_text(encoding="utf-8"))
+            payloads.append(json.loads(DATA_PATH.read_text(encoding="utf-8")))
         except Exception as exc:  # noqa: BLE001 — 档案损毁就改抓线上
             print(f"读不到本地执行纪录,改从线上看板抓: {exc}")
     url = os.environ.get("PAGES_DATA_URL", DEFAULT_PAGES_DATA_URL).strip()
-    if not url:
-        return {}
-    try:
-        resp = requests.get(url, timeout=30)
-        if resp.ok:
-            return resp.json()
-        print(f"线上看板 data.json HTTP {resp.status_code},重新开始执行纪录")
-    except Exception as exc:  # noqa: BLE001
-        print(f"抓取线上看板失败,重新开始执行纪录: {exc}")
-    return {}
+    if url:
+        remote = fetch_json(url)
+        if remote:
+            payloads.append(remote)
+        else:
+            print("线上看板 data.json 无法使用,再试按分钟分片")
+        base = pages_base_url()
+        if base:
+            now_ms = int(time.time() * 1000)
+            for slot in live_slot_names(now_ms, ahead=0, behind=12):
+                got = fetch_json(f"{base}/live/{slot}.json")
+                if got:
+                    payloads.append(got)
+    return combine_payloads(*payloads)
 
 
 def previous_runs() -> list[dict]:
     return load_previous_payload().get("runs", []) or []
+
+
+def write_live_slots(payload: dict, generated_ms: int) -> list[Path]:
+    """写入当前分钟及未来若干分钟的 live/ 槽位,供前端绕过 data.json 的 10 分钟缓存。"""
+    live_dir = DASHBOARD / "live"
+    live_dir.mkdir(parents=True, exist_ok=True)
+    body = json.dumps(payload, ensure_ascii=False)
+    written: list[Path] = []
+    for name in live_slot_names(generated_ms, ahead=3, behind=0):
+        path = live_dir / f"{name}.json"
+        path.write_text(body, encoding="utf-8")
+        written.append(path)
+    return written
 
 
 # GitHub 取消作业常见退出码:130=SIGINT, 143=SIGTERM, 137=SIGKILL
@@ -139,18 +264,21 @@ def main() -> int:
         return 1
 
     runs = previous_runs()
+    extra = incoming_run()
+    if extra:
+        runs = merge_runs([extra], runs)
+        print(f"已合并长跑作业传入的执行纪录({extra.get('ts_ms')})")
     if LOG_PATH.exists():
         cancelled = bot_run_cancelled()
         ok = os.environ.get("BOT_EXIT", "0") == "0" or cancelled
         if cancelled and os.environ.get("BOT_EXIT", "0") != "0":
             print("检测到作业取消/终止信号,本轮不记为失败")
-        runs.insert(0, {
+        runs = merge_runs([{
             "ts_ms": int(time.time() * 1000),
             "ok": ok,
             "dry_run": os.environ.get("DRY_RUN", "").lower() in ("1", "true", "yes"),
             "log": LOG_PATH.read_text(encoding="utf-8-sig", errors="replace")[-MAX_LOG_CHARS:],
-        })
-        runs = runs[:MAX_RUNS]
+        }], runs)
     else:
         # Pages 独立刷新:沿用历史,但去掉取消作业留下的假失败
         before = runs[0].get("ok") if runs else None
@@ -183,10 +311,14 @@ def main() -> int:
     DASHBOARD.mkdir(exist_ok=True)
     sync_pages_assets()
     DATA_PATH.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    slots = write_live_slots(payload, payload["generated_ms"])
     if LEGACY_ENC.exists():  # 旧的加密档已不再使用
         LEGACY_ENC.unlink()
         print(f"已移除旧的 {LEGACY_ENC.name}")
-    print(f"已写入 {DATA_PATH}(币别: {', '.join(currencies) or '无'},执行纪录 {len(runs)} 笔)")
+    print(
+        f"已写入 {DATA_PATH}(币别: {', '.join(currencies) or '无'},"
+        f"执行纪录 {len(runs)} 笔,live 槽位 {len(slots)} 个)"
+    )
     return 0
 
 

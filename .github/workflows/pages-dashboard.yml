@@ -1,13 +1,25 @@
 name: Pages Dashboard
 
-# 与放贷长跑分开:长跑作业要跑约 340 分钟才轮到 upload/deploy,
-# 公开站会一直停在上一次结束时的 data.json。这个工作流单独拉账户、
-# 写 dashboard/、部署 Pages,可与 lending-bot 并行。
+# 与放贷长跑分开:长跑作业要跑约 340 分钟才轮到作业结束时的 upload/deploy。
+# 这个工作流单独拉账户、写 dashboard/、部署 Pages,可与 lending-bot 并行。
+# 长跑在借贷账面变化时会 workflow_dispatch 本工作流(并传入最新执行纪录);
+# 日程是兜底。concurrency 会取消进行中的刷新,故长跑侧若已有排队/进行中的
+# 刷新就不会再派发,避免连环取消。不要在这里启动放贷作业。
 on:
   schedule:
-    # GitHub cron 常有延迟;目标大约每 5 分钟刷新一次看板
-    - cron: "*/5 * * * *"
+    # GitHub cron 常有延迟;约每 2 分钟兜底一次,及时刷新仍靠长跑派发
+    - cron: "*/2 * * * *"
   workflow_dispatch:
+    inputs:
+      reason:
+        description: "刷新原因(book-change / fallback / manual)"
+        required: false
+        type: string
+        default: manual
+      run_json:
+        description: "可选,长跑作业传入的最新一笔执行纪录 JSON"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -34,14 +46,22 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      - name: Write incoming run
+        if: github.event_name == 'workflow_dispatch' && inputs.run_json != ''
+        env:
+          INCOMING_RUN_JSON: ${{ inputs.run_json }}
+        run: python3 -c "import os; open('incoming-run.json','w',encoding='utf-8').write(os.environ.get('INCOMING_RUN_JSON') or '')"
+
       - name: Build dashboard
         id: publish
         env:
           BFX_API_KEY: ${{ secrets.BFX_API_KEY }}
           BFX_API_SECRET: ${{ secrets.BFX_API_SECRET }}
           DASHBOARD_PASSWORD: ${{ secrets.DASHBOARD_PASSWORD }}
+          # 长跑派发时带上最新一笔执行纪录,与公开站历史合并(走档案以免多行 log 弄坏环境变数)
+          INCOMING_RUN_PATH: ${{ github.event_name == 'workflow_dispatch' && inputs.run_json != '' && 'incoming-run.json' || '' }}
         # 不设 BOT_EXIT、也没有 bot_run.log → 只刷新账户快照与 generated_ms,
-        # 沿用线上看板里的执行纪录(见 lending.publish)
+        # 沿用线上看板(含 live/ 分钟槽位)里的执行纪录,并可合并传入的一笔
         run: PYTHONPATH=src python -m lending.publish
 
       - name: Upload Pages artifact

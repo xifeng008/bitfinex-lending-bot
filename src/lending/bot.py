@@ -48,6 +48,11 @@ from lending.bfx import (
     load_dotenv,
     log,
 )
+from lending.pages_sync import (
+    book_fingerprint,
+    latest_local_run,
+    trigger_pages_dashboard,
+)
 from lending.pricing import (
     _BANDS_CACHE,
     choose_pricing_bands,
@@ -482,10 +487,10 @@ def pull_remote_config() -> None:
 
 
 def publish_dashboard() -> None:
-    """长跑模式下定期写出本地 dashboard/(供作业结束时上传 Pages)。
+    """长跑模式下写出本地 dashboard/,并可由调用方请求 pages-dashboard 部署。
 
-    同时尝试拉取远程 config.json。公开站的更新改由 workflow 的
-    upload-pages-artifact + deploy-pages 完成,不再 git commit / push。
+    同时尝试拉取远程 config.json。本地档不会直接变成公开站;公开站由
+    pages-dashboard 工作流拉账户并部署,作业结束时也会再上传一次。
     """
     pull_remote_config()
     env = dict(os.environ, BOT_EXIT="0")
@@ -548,6 +553,7 @@ def main() -> int:
         f"(挂单天期上限 {MAX_PERIOD_DAYS} 天)")
     deadline = time.time() + loop_minutes * 60
     last_verbose = last_publish = 0.0
+    last_book_fp = None
     failed = False
     # Actions 取消作业会发 SIGTERM;不要把它当成策略失败(退出码非 0 → 看板「最近失败」)
     stop = {"flag": False}
@@ -567,12 +573,32 @@ def main() -> int:
                 last_verbose = started
                 config = load_config()  # 让长跑中改 config.json(例如 paused)也能生效
             failed = run_once(client, config, dry_run, verbose)
-            if publish_in_loop and started - last_publish >= publish_every:
-                last_publish = started
+            if publish_in_loop:
+                book_changed = False
                 try:
-                    publish_dashboard()
-                except Exception as exc:  # noqa: BLE001 — 发布失败不该中断放贷
-                    log(f"发布仪表板失败 — {exc}")
+                    enabled = [
+                        ccy for ccy, cfg in config.get("currencies", {}).items()
+                        if cfg.get("enabled")
+                    ]
+                    fingerprint = book_fingerprint(client, enabled)
+                    book_changed = last_book_fp is not None and fingerprint != last_book_fp
+                    last_book_fp = fingerprint
+                except Exception as exc:  # noqa: BLE001 — 侦测失败仍按定时发布
+                    log(f"读取借贷账面失败,本轮按定时发布 — {exc}")
+                due = last_publish == 0 or started - last_publish >= publish_every
+                if book_changed or due:
+                    last_publish = started
+                    try:
+                        publish_dashboard()
+                    except Exception as exc:  # noqa: BLE001 — 发布失败不该中断放贷
+                        log(f"发布仪表板失败 — {exc}")
+                    else:
+                        reason = "book-change" if book_changed else "fallback"
+                        try:
+                            if trigger_pages_dashboard(reason=reason, run=latest_local_run()):
+                                log(f"已请求刷新公开看板({reason})")
+                        except Exception as exc:  # noqa: BLE001
+                            log(f"请求刷新公开看板失败 — {exc}")
             if stop["flag"]:
                 log("已响应停止信号,正常结束")
                 return 0

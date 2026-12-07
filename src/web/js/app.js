@@ -1,11 +1,58 @@
 let chart, payload, chartRange = "all", runsExpanded = false;
 const RUN_PREVIEW = 5;
+const POLL_MS = 15000;
+const STALE_MS = 4 * 60 * 1000;
+const TZ_SHANGHAI = "Asia/Shanghai";
+let lastRefreshAt = 0;
+let ageTimer = null;
 const fmt = (n, d = 2) => Number(n).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
-const ts = ms => ms ? new Date(ms).toLocaleString("zh-CN", { hour12: false }) : "–";
+const ts = ms => ms ? new Date(ms).toLocaleString("zh-CN", { timeZone: TZ_SHANGHAI, hour12: false }) : "–";
 const b64d = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
 const esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const hex = buf => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, "0")).join("");
 const displayCcy = c => (c === "UST" ? "USDT" : c);
+
+function agoLabel(ms) {
+  if (!ms) return "–";
+  const sec = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (sec < 60) return `${sec} 秒前`;
+  const min = Math.max(1, Math.round(sec / 60));
+  return `${min} 分钟前`;
+}
+function formatUpdated(ms) {
+  if (!ms) return "数据更新于 –";
+  return `数据更新于 ${ts(ms)}（${agoLabel(ms)}）GMT+8`;
+}
+function dataIsStale(ms) {
+  return !!ms && (Date.now() - ms > STALE_MS);
+}
+function liveSlotName(ms, offsetMin) {
+  const d = new Date(ms + offsetMin * 60000);
+  const p = n => String(n).padStart(2, "0");
+  return `${d.getUTCFullYear()}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}${p(d.getUTCHours())}${p(d.getUTCMinutes())}`;
+}
+async function fetchOnePayload(url) {
+  const r = await fetch(url, { cache: "no-store", headers: { "Cache-Control": "no-cache", "Pragma": "no-cache" } });
+  if (r.status === 404) return { missing: true };
+  if (!r.ok) throw new Error("读取失败: HTTP " + r.status);
+  const data = await r.json();
+  return data && typeof data === "object" ? data : null;
+}
+async function fetchPayload() {
+  // GitHub Pages CDN 对 data.json 固定 10 分钟缓存且忽略查询串。
+  // live/YYYYMMDDHHMM.json 按 UTC 分钟命名,10 分钟内不复用,首次请求是未命中。
+  const now = Date.now();
+  const urls = [0, -1, -2].map(off => `live/${liveSlotName(now, off)}.json?t=${now}`);
+  urls.push(`data.json?t=${now}`);
+  const results = await Promise.all(urls.map(url => fetchOnePayload(url).catch(() => null)));
+  const found = results.filter(x => x && !x.missing && x.generated_ms);
+  if (found.length) {
+    found.sort((a, b) => (b.generated_ms || 0) - (a.generated_ms || 0));
+    return found[0];
+  }
+  if (results.every(x => x && x.missing)) throw new Error("暂无数据 — 等机器人跑完第一轮后就会出现");
+  throw new Error("读取 data.json 失败");
+}
 
 function enrichDaily(rows) {
   // Prefer published net/gross/fee; else estimate 15% platform fee from 实领
@@ -79,10 +126,8 @@ async function refresh(fromButton) {
     if (txt) txt.textContent = "读取中";
   }
   try {
-    const r = await fetch("data.json?t=" + Date.now(), { cache: "no-store" });
-    if (r.status === 404) throw new Error("暂无数据 — 等机器人跑完第一轮后就会出现");
-    if (!r.ok) throw new Error("读取 data.json 失败: HTTP " + r.status);
-    payload = await r.json();
+    payload = await fetchPayload();
+    lastRefreshAt = Date.now();
     err.textContent = "";
     err.classList.remove("show");
   } catch (e) {
@@ -175,20 +220,30 @@ function groupLoans(items) {
   return [...map.values()].sort((a, b) => b.total - a.total);
 }
 
+function renderFreshness() {
+  const updated = formatUpdated(payload && payload.generated_ms);
+  const stale = dataIsStale(payload && payload.generated_ms);
+  const foot = document.getElementById("updatedFoot");
+  if (foot) foot.textContent = stale ? `${updated} · 数据可能已过时` : updated;
+  return { updated, stale };
+}
 function renderStatus() {
   const el = document.getElementById("statusLine");
+  if (!el || !payload) return;
+  const { updated, stale } = renderFreshness();
   const runs = payload.runs || [];
-  const when = ts(payload.generated_ms);
+  const staleHtml = stale
+    ? `<span class="sep">·</span><span class="stale">数据可能已过时（已超过 ${Math.max(1, Math.round((Date.now() - payload.generated_ms) / 60000))} 分钟未更新）</span>`
+    : "";
   if (!runs.length) {
-    el.innerHTML = `数据同步 · <span>${esc(when)}</span>`;
+    el.innerHTML = `<span>${esc(updated)}</span>${staleHtml}`;
     return;
   }
   const latest = runs[0];
   const cls = latest.ok ? "ok" : "bad";
   const label = latest.ok ? "运行正常" : "最近失败";
   const dry = latest.dry_run ? " · 模拟运行" : "";
-  // One line only: status + single timestamp (prefer data generated time)
-  el.innerHTML = `<span class="${cls}">● ${label}${dry}</span><span class="sep">·</span><span>${esc(when)}</span>`;
+  el.innerHTML = `<span class="${cls}">● ${label}${dry}</span><span class="sep">·</span><span>${esc(updated)}</span>${staleHtml}`;
 }
 
 function renderRuns(hostId, limit) {
@@ -251,9 +306,16 @@ function renderOverview(d, unit) {
   document.getElementById("heroShare").textContent =
     lentTotal > 0 ? `已放贷 ${fmt(pct(lentTotal), 0)}%` : "暂无放贷";
 
+  const usedItems = items.filter(p => p.used);
+  const unusedItems = items.filter(p => !p.used);
+  const usedTotal = usedItems.reduce((s, p) => s + (Number(p.amount) || 0), 0);
+  const unusedTotal = unusedItems.reduce((s, p) => s + (Number(p.amount) || 0), 0);
   const idle = idleCopy(available);
+  const lentCount = unusedTotal > 0
+    ? `生息中 ${fmt(usedTotal, 2)} · 已提供 ${fmt(unusedTotal, 2)}`
+    : `${items.length} 笔`;
   const rows = [
-    { name: "放贷中", count: `${items.length} 笔`, amtText: fmt(lentTotal, 2), p: pct(lentTotal), color: "var(--mint)", tip: null },
+    { name: "放贷中", count: lentCount, amtText: fmt(lentTotal, 2), p: pct(lentTotal), color: "var(--mint)", tip: null },
     { name: "挂单中", count: `${offers.length} 笔`, amtText: fmt(offerTotal, 2), p: pct(offerTotal), color: "var(--sky)", tip: null },
     { name: "闲置", count: idle.count, amtText: idle.amt, p: pct(available), color: "var(--sand)", tip: idle.tip },
   ];
@@ -265,7 +327,8 @@ function renderOverview(d, unit) {
       <div class="meta"><span>${esc(r.tip || r.count)}</span><span>${fmt(r.p, 1)}%</span></div>
     </div>`).join("");
   document.getElementById("allocBar").innerHTML =
-    `<i class="lent" style="width:${pct(lentTotal).toFixed(2)}%"></i>` +
+    `<i class="lent" style="width:${pct(usedTotal).toFixed(2)}%"></i>` +
+    `<i class="provided" style="width:${pct(unusedTotal).toFixed(2)}%"></i>` +
     `<i class="offer" style="width:${pct(offerTotal).toFixed(2)}%"></i>` +
     `<i class="idle" style="width:${pct(available).toFixed(2)}%"></i>`;
 
@@ -606,7 +669,6 @@ function render() {
     renderDetail(d, unit);
   }
   if (sessionStorage.getItem("cfgUnlocked") === "1") revealSettings();
-  document.getElementById("updatedFoot").textContent = ts(payload.generated_ms);
   renderStatus();
 }
 
@@ -716,8 +778,18 @@ function copyCfg() {
 }
 
 document.getElementById("cfgPw").addEventListener("keydown", e => { if (e.key === "Enter") unlockSettings(); });
+function maybeRefresh() {
+  if (Date.now() - lastRefreshAt < 2000) return;
+  refresh();
+}
 refresh();
-setInterval(refresh, 60000);
+setInterval(refresh, POLL_MS);
+if (ageTimer) clearInterval(ageTimer);
+ageTimer = setInterval(() => { if (payload) renderStatus(); }, 1000);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") maybeRefresh();
+});
+window.addEventListener("focus", maybeRefresh);
 (function applyViewQuery() {
   const q = new URLSearchParams(location.search);
   const v = q.get("view");

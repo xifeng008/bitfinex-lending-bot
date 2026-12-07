@@ -21,6 +21,7 @@ permissions:
   contents: read
   pages: write
   id-token: write
+  actions: write # 长跑中派发 pages-dashboard,不派发放贷作业
 
 concurrency:
   group: lending-bot
@@ -52,7 +53,11 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
           # 排程觸發:長跑 340 分鐘(留餘裕給安裝與最後發佈);手動觸發:依輸入
           LOOP_MINUTES: ${{ github.event_name == 'schedule' && '340' || inputs.loop_minutes }}
-          PUBLISH_IN_LOOP: "1" # 長跑中每 publish_every_minutes 分鐘寫一次本地 dashboard/ 並重讀 config
+          PUBLISH_IN_LOOP: "1" # 長跑中寫本地 dashboard/;账面变化时请求 pages-dashboard
+          TRIGGER_PAGES_ON_CHANGE: "1"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PAGES_WORKFLOW_REF: ${{ github.ref_name }}
         # 輸出留一份到 bot_run.log 給儀表板顯示,並保留原始退出碼
         run: |
           set +e

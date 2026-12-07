@@ -24,20 +24,21 @@ PYTHONPATH=src python -m lending.publish     # 把账户数据与前端写进本
 PYTHONPATH=src python -m lending.dashboard   # 本机只读看板（http://localhost:8899）
 ```
 
-GitHub Actions 同样用 `PYTHONPATH=src python -m lending.bot` / `python -m lending.publish` 启动，再用 `upload-pages-artifact` + `deploy-pages` 发布。放贷长跑与看板刷新拆成两个工作流：`lending-bot` 负责 24/7 挂单（结束时也会发一次 Pages），`pages-dashboard` 可并行跑，按日程刷新公开站的 `data.json`，避免长跑期间看板停住。
+GitHub Actions 同样用 `PYTHONPATH=src python -m lending.bot` / `python -m lending.publish` 启动，再用 `upload-pages-artifact` + `deploy-pages` 发布。放贷长跑与看板刷新拆成两个工作流：`lending-bot` 负责 24/7 挂单（长跑中若挂单或在贷变化会立刻请求刷新公开站，结束时也会再发一次 Pages），`pages-dashboard` 可并行跑，按日程兜底刷新公开站的 `data.json`。
 
 ```
 .
 ├── README.md                            # 项目说明
 ├── config.json                          # 放贷参数
 ├── requirements.txt / pyproject.toml / pytest.ini
-├── .github/workflows/lending-bot.yml    # Actions 长跑 + 结束时 Pages 发布
-├── .github/workflows/pages-dashboard.yml# 并行刷新公开看板(约每 5 分钟)
+├── .github/workflows/lending-bot.yml    # Actions 长跑；账面变化时请求刷新公开站
+├── .github/workflows/pages-dashboard.yml# 并行刷新公开看板(变化时立刻部署,日程兜底)
 ├── src/                                 # 唯一的应用源码树
 │   ├── lending/                         # 生产代码包（用 python -m lending.* 启动）
 │   │   ├── bfx.py                       # REST 客户端、字段常量、日志、.env
 │   │   ├── pricing.py                   # 定价纯函数（无网络 I/O）
 │   │   ├── bot.py                       # 挂单编排与长跑循环
+│   │   ├── pages_sync.py                # 侦测账面变化并请求 Pages 刷新
 │   │   ├── dashboard.py + dashboard.html# 本机只读看板（localhost:8899）
 │   │   └── publish.py                   # 写本地 dashboard/（gitignore），供 Actions 上传
 │   ├── tests/                           # 单元测试
@@ -210,7 +211,7 @@ Bitfinex 网页里的 Auto-Renew 会用「利率 0（跟随 FRR）」把整笔�
 暂停时机器人每轮只做两件事：**收回所有未成交的挂单**，然后停手不挂新单。
 看板照常更新，运行记录会显示「挂单已暂停」。
 
-长跑作业会按 `publish_every_minutes`（本仓库为 2 分钟）重读工作目录里的 `config.json`；发布前会尝试 `git fetch` 并只更新远程的 `config.json`，因此你在 GitHub 上提交的配置，通常在下一轮之后生效。公开站在每个 Actions 作业结束时由 Pages 部署更新。注意：正在跑的作业用的是启动时检出的 Python 代码（`src/lending/`），**改 Python 代码需要重新派发作业**才会生效。
+长跑作业会按 `publish_every_minutes`（本仓库为 2 分钟）重读工作目录里的 `config.json`；发布前会尝试 `git fetch` 并只更新远程的 `config.json`，因此你在 GitHub 上提交的配置，通常在下一轮之后生效。挂单或在贷一有变化，长跑作业会写出本地看板并派发 `pages-dashboard`，公开站通常约一分钟内更新；没有变化时仍按该间隔与日程兜底刷新。注意：正在跑的作业用的是启动时检出的 Python 代码（`src/lending/`），**改 Python 代码需要重新派发作业**才会生效，当前长跑不会被这次提交打断。
 
 **已经成交的放贷无法提前收回**，但天期上限 7 天，暂停后最慢一周资金全部回到钱包。可在看板「明细 → 放贷中」里看到期时间。
 
@@ -282,11 +283,11 @@ Bitfinex 网页里的 Auto-Renew 会用「利率 0（跟随 FRR）」把整笔�
 
 网址：<https://xifeng008.github.io/bitfinex-lending-bot/>
 
-每个 Actions 作业结束时，会把「账户状态 + 配置 + 运行日志」写入本地 `dashboard/data.json`，同步 `src/web` 前端，再通过 GitHub Pages（Actions 部署）发布。长跑过程中也会按 `publish_every_minutes` 刷新本地构建并重读 `config.json`；线上看板在作业成功部署后更新。页面本身大约每 60 秒自动刷新一次（请硬刷新一次以加载最新前端；GitHub Pages 对 `index.html` 仍有约 10 分钟缓存）。
+每个 Actions 作业会把「账户状态 + 配置 + 运行日志」写入本地 `dashboard/data.json`，并同时写入按 UTC 分钟命名的 `live/YYYYMMDDHHMM.json` 槽位（预写未来几分钟，避免 404 被 CDN 缓存），同步 `src/web` 前端，再通过 GitHub Pages 发布。GitHub Pages 对 `data.json` 固定 `Cache-Control: max-age=600` 且忽略查询串，前端每 15 秒（标签页重新可见时也会）去拉这些分钟槽位，取 `generated_ms` 最新的一份，并显示「数据更新于 …（N 秒/分钟前）GMT+8」；若快照超过约 4 分钟未更新会提示可能已过时。长跑在借贷变化时会派发 Pages 刷新并把最新执行纪录合并进去，避免运行记录停在旧时间戳。请硬刷新一次以加载最新前端（`index.html` 仍可能被缓存约 10 分钟）。
 
 > **这份数据是公开的。** 仓库和 GitHub Pages 都公开，任何人打开网址都能看到钱包余额、每日利息、放贷部位与运行日志，而且可能被搜索引擎索引。这是刻意的选择（看板公开，只有设置区要密码）。旧版曾把明文 `data.json` 提交进仓库，那些内容仍可能留在 git 历史里。
 
-显示内容包括：钱包总额与分配（放贷中 / 挂单中 / 闲置）、总收益（已发布账本的累计实领，并标明日期范围）、每日实领折线、明细折叠列表，以及最近若干次机器人运行记录。
+显示内容包括：钱包总额与分配（放贷中会拆出生息中 / 已提供，以及挂单中 / 闲置）、总收益（已发布账本的累计实领，并标明日期范围）、每日实领折线、明细折叠列表，以及最近若干次机器人运行记录。
 
 ## 设置区的密码
 
