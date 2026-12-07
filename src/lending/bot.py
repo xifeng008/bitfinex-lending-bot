@@ -68,6 +68,10 @@ from lending.pricing import (
 # 递减定价才不会每次重挂都从最高分位重来。只存在内存里,长跑模式下跨轮有效。
 OFFER_BORN: dict[int, float] = {}
 OFFER_MARKET: dict[int, int] = {}
+# 每个币别上次「零头并单」的时间戳(epoch 秒)。每分钟为 0.01 撤单重挂会丢掉簿上排队位置,
+# 还会清掉 OFFER_BORN 让新单从 start_percentile 重来。
+LAST_DUST_AT: dict[str, float] = {}
+DEFAULT_DUST_INTERVAL_MINUTES = 45
 
 
 def market_bands(client: Bitfinex, symbol: str, cfg: dict) -> dict[int, list[float]] | None:
@@ -141,6 +145,30 @@ def funding_available(client: Bitfinex, currency: str) -> float:
                 raise RuntimeError(f"{currency} funding 钱包没有回传可用余额")
             return float(w[W_AVAILABLE])
     return 0.0
+
+
+
+def dust_interval_seconds(cfg: dict) -> float:
+    """零头并单最短间隔(秒)。config 的 consolidate_dust_minutes,默认 45 分钟。"""
+    minutes = float(cfg.get("consolidate_dust_minutes", DEFAULT_DUST_INTERVAL_MINUTES))
+    return max(0.0, minutes) * 60.0
+
+
+def should_consolidate_dust(available: float, min_size: float, has_live: bool,
+                            enabled: bool, last_ts: float, now: float,
+                            interval_sec: float) -> bool:
+    """是否该为「可用余额 < 最小挂单额」撤一笔挂单并入。
+
+    interval_sec<=0 时不限频(旧行为);否则必须已经有过计时起点(last_ts>0)且满间隔
+    才撤单。进程刚启动时先由呼叫端写入 LAST_DUST_AT,避免一开机就撤单丢排队。
+    """
+    if not enabled or not has_live or not (0 < available < min_size):
+        return False
+    if interval_sec <= 0:
+        return True
+    if last_ts <= 0:
+        return False
+    return (now - last_ts) >= interval_sec
 
 
 # ----------------------------------------------------------------------------
@@ -257,22 +285,48 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
         OFFER_MARKET.pop(oid, None)
         repriced.add(oid)
 
-    # 2. 可用资金;零头不足最小额时,撤回最新一笔挂单并入(下一轮一起重挂)
+    # 2. 可用资金;零头不足最小额时,偶尔撤回最新一笔挂单并入。
+    #    不能每分钟都撤:会丢掉簿上排队位置,且若清掉 OFFER_BORN,新单会从高分位重来。
     available = funding_available(client, currency) - float(cfg.get("reserve_amount", 0))
     min_size = float(cfg.get("min_offer_size", 150))
     live = [o for o in offers if int(o[O_ID]) not in repriced]
-    if 0 < available < min_size and live and bool(cfg.get("consolidate_dust", True)):
+    inherit_born: float | None = None
+    inherit_market = 0
+    dust_interval = dust_interval_seconds(cfg)
+    now = time.time()
+    dust_enabled = bool(cfg.get("consolidate_dust", True))
+    dust_candidate = 0 < available < min_size and bool(live) and dust_enabled
+    # 进程内第一次见到零头:只启动计时,本轮不撤,保住簿上排队位置
+    if dust_candidate and currency not in LAST_DUST_AT:
+        LAST_DUST_AT[currency] = now
+    if should_consolidate_dust(
+        available, min_size, bool(live), dust_enabled,
+        LAST_DUST_AT.get(currency, 0.0), now, dust_interval,
+    ):
         youngest = max(live, key=lambda o: OFFER_BORN.get(int(o[O_ID]), o[O_MTS_CREATED]))
-        log(f"{currency}: 零头 {available:.2f} 不足最小额,撤回挂单 #{youngest[O_ID]}"
-            f"({abs(float(youngest[O_AMOUNT])):.2f})并入后一起重挂")
+        yid = int(youngest[O_ID])
+        inherit_born = OFFER_BORN.get(yid, float(youngest[O_MTS_CREATED]))
+        inherit_market = OFFER_MARKET.get(
+            yid,
+            MAX_PERIOD_DAYS if int(youngest[O_PERIOD]) >= MAX_PERIOD_DAYS else MIN_PERIOD_DAYS,
+        )
+        log(f"{currency}: 零头 {available:.2f} 不足最小额,撤回挂单 #{yid}"
+            f"({abs(float(youngest[O_AMOUNT])):.2f})并入后一起重挂"
+            f"(保留原挂单年龄 {(now * 1000 - inherit_born) / 60_000:.0f} 分钟)")
         if not dry_run:
-            client.auth("auth/w/funding/offer/cancel", {"id": youngest[O_ID]})
+            client.auth("auth/w/funding/offer/cancel", {"id": yid})
             time.sleep(1)  # 等取消后的资金回到可用余额
             available = funding_available(client, currency) - float(cfg.get("reserve_amount", 0))
         else:
             available += abs(float(youngest[O_AMOUNT]))
-        OFFER_BORN.pop(int(youngest[O_ID]), None)
-        OFFER_MARKET.pop(int(youngest[O_ID]), None)
+        OFFER_BORN.pop(yid, None)
+        OFFER_MARKET.pop(yid, None)
+        LAST_DUST_AT[currency] = now
+    elif dust_candidate:
+        wait_m = max(0.0, (dust_interval - (now - LAST_DUST_AT.get(currency, 0.0))) / 60.0)
+        if verbose:
+            log(f"{currency}: 零头 {available:.2f} 不足最小额,距上次并单不足"
+                f" {dust_interval / 60:.0f} 分钟(约再等 {wait_m:.0f} 分钟),本轮不撤单保排队")
 
     max_lend = float(cfg.get("max_lend_amount", 0))
     if max_lend > 0 and available >= min_size:  # 总放贷上限:已投入加上这轮要挂的不超过它
@@ -288,13 +342,17 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
                 f"(挂单中 {len(offers)} 笔)")
         return
 
-    # 3. 新资金:每笔在各市场中挑目标价最高者
+    # 3. 新资金:每笔在各市场中挑目标价最高者。
+    #    刚做完零头并单时,第一笔继承被撤单的出生时间与定价市场,递减定价才不会重来。
     plan = plan_new_offers(available, bands, spike, cfg)
     log(f"{currency}: 可挂出资金 {available:.2f},拆成 {len(plan)} 笔")
-    for amount, rate_pct, period, market in plan:
+    for i, (amount, rate_pct, period, market) in enumerate(plan):
+        born = inherit_born if i == 0 and inherit_born is not None else None
+        mkt = inherit_market if born is not None and inherit_market else market
         log(f"{currency}: 挂单 {amount:.2f} @ {rate_pct:.4f}%/日 (APR {rate_pct * 365:.1f}%),"
-            f"{period} 天(依 {market} 天期市场定价)")
-        submit_offer(client, symbol, amount, rate_pct, period, dry_run, market=market)
+            f"{period} 天(依 {mkt} 天期市场定价)"
+            + ("(继承并单前年龄)" if born is not None else ""))
+        submit_offer(client, symbol, amount, rate_pct, period, dry_run, born_ms=born, market=mkt)
 
 
 # ----------------------------------------------------------------------------
