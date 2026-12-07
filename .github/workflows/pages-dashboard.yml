@@ -1,0 +1,64 @@
+name: Pages Dashboard
+
+# 与放贷长跑分开:长跑作业要跑约 340 分钟才轮到 upload/deploy,
+# 公开站会一直停在上一次结束时的 data.json。这个工作流单独拉账户、
+# 写 dashboard/、部署 Pages,可与 lending-bot 并行。
+on:
+  schedule:
+    # GitHub cron 常有延迟;目标大约每 5 分钟刷新一次看板
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages-dashboard
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      has_dashboard: ${{ steps.upload.outcome == 'success' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Build dashboard
+        id: publish
+        env:
+          BFX_API_KEY: ${{ secrets.BFX_API_KEY }}
+          BFX_API_SECRET: ${{ secrets.BFX_API_SECRET }}
+          DASHBOARD_PASSWORD: ${{ secrets.DASHBOARD_PASSWORD }}
+        # 不设 BOT_EXIT、也没有 bot_run.log → 只刷新账户快照与 generated_ms,
+        # 沿用线上看板里的执行纪录(见 lending.publish)
+        run: PYTHONPATH=src python -m lending.publish
+
+      - name: Upload Pages artifact
+        id: upload
+        if: steps.publish.outcome == 'success'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dashboard
+
+  deploy:
+    needs: publish
+    if: needs.publish.outputs.has_dashboard == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

@@ -70,6 +70,8 @@ jobs:
           BFX_API_SECRET: ${{ secrets.BFX_API_SECRET }}
           DASHBOARD_PASSWORD: ${{ secrets.DASHBOARD_PASSWORD }}
           BOT_EXIT: ${{ steps.bot.outputs.exit_code || '1' }}
+          # 作业被取消 / SIGTERM 时不要把这一轮记成「最近失败」
+          BOT_CANCELLED: ${{ cancelled() }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
         run: PYTHONPATH=src python -m lending.publish
 

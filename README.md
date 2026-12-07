@@ -24,14 +24,15 @@ PYTHONPATH=src python -m lending.publish     # 把账户数据与前端写进本
 PYTHONPATH=src python -m lending.dashboard   # 本机只读看板（http://localhost:8899）
 ```
 
-GitHub Actions 同样用 `PYTHONPATH=src python -m lending.bot` / `python -m lending.publish` 启动，再用 `upload-pages-artifact` + `deploy-pages` 发布。
+GitHub Actions 同样用 `PYTHONPATH=src python -m lending.bot` / `python -m lending.publish` 启动，再用 `upload-pages-artifact` + `deploy-pages` 发布。放贷长跑与看板刷新拆成两个工作流：`lending-bot` 负责 24/7 挂单（结束时也会发一次 Pages），`pages-dashboard` 可并行跑，按日程刷新公开站的 `data.json`，避免长跑期间看板停住。
 
 ```
 .
 ├── README.md                            # 项目说明
 ├── config.json                          # 放贷参数
 ├── requirements.txt / pyproject.toml / pytest.ini
-├── .github/workflows/lending-bot.yml    # Actions 长跑 + Pages 发布
+├── .github/workflows/lending-bot.yml    # Actions 长跑 + 结束时 Pages 发布
+├── .github/workflows/pages-dashboard.yml# 并行刷新公开看板(约每 5 分钟)
 ├── src/                                 # 唯一的应用源码树
 │   ├── lending/                         # 生产代码包（用 python -m lending.* 启动）
 │   │   ├── bfx.py                       # REST 客户端、字段常量、日志、.env

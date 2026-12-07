@@ -18,6 +18,7 @@ DASHBOARD_PASSWORD 必须够长够乱(默认产生 20 字符随机字符串),否
 
 环境变数:BFX_API_KEY / BFX_API_SECRET / DASHBOARD_PASSWORD / BOT_EXIT / DRY_RUN
 可选:PAGES_DATA_URL(线上看板 data.json 地址,用来接续执行纪录)
+可选:BOT_CANCELLED=1 — 作业取消/SIGTERM 时不要把本轮记成失败
 """
 from __future__ import annotations
 
@@ -95,6 +96,36 @@ def previous_runs() -> list[dict]:
     return load_previous_payload().get("runs", []) or []
 
 
+# GitHub 取消作业常见退出码:130=SIGINT, 143=SIGTERM, 137=SIGKILL
+_CANCEL_EXIT_CODES = {"130", "143", "137"}
+# 机器人真正失败时会写入的标记(见 bot.run_once / 启动校验)
+_REAL_FAIL_MARKERS = ("失败 —", "错误: 请设定", "错误: 缺少")
+
+
+def bot_run_cancelled() -> bool:
+    """作业被取消或进程收到终止信号时,不应把本轮标成「最近失败」。"""
+    flag = os.environ.get("BOT_CANCELLED", "").strip().lower()
+    if flag in ("1", "true", "yes"):
+        return True
+    return os.environ.get("BOT_EXIT", "0").strip() in _CANCEL_EXIT_CODES
+
+
+def scrub_cancel_false_failures(runs: list[dict]) -> list[dict]:
+    """数据刷新(无新 bot_run.log)时,清掉「取消作业却写成失败」的假失败。
+
+    真实 API/挂单失败的 log 会带「失败 —」等标记;取消长跑时往往只有正常挂单
+    输出,却因非零退出码被写成 ok=false,公开站就会一直显示「最近失败」。
+    """
+    if not runs or runs[0].get("ok") is not False:
+        return runs
+    log = runs[0].get("log") or ""
+    if any(m in log for m in _REAL_FAIL_MARKERS):
+        return runs
+    fixed = dict(runs[0])
+    fixed["ok"] = True
+    return [fixed, *runs[1:]]
+
+
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -109,13 +140,23 @@ def main() -> int:
 
     runs = previous_runs()
     if LOG_PATH.exists():
+        cancelled = bot_run_cancelled()
+        ok = os.environ.get("BOT_EXIT", "0") == "0" or cancelled
+        if cancelled and os.environ.get("BOT_EXIT", "0") != "0":
+            print("检测到作业取消/终止信号,本轮不记为失败")
         runs.insert(0, {
             "ts_ms": int(time.time() * 1000),
-            "ok": os.environ.get("BOT_EXIT", "0") == "0",
+            "ok": ok,
             "dry_run": os.environ.get("DRY_RUN", "").lower() in ("1", "true", "yes"),
             "log": LOG_PATH.read_text(encoding="utf-8-sig", errors="replace")[-MAX_LOG_CHARS:],
         })
         runs = runs[:MAX_RUNS]
+    else:
+        # Pages 独立刷新:沿用历史,但去掉取消作业留下的假失败
+        before = runs[0].get("ok") if runs else None
+        runs = scrub_cancel_false_failures(runs)
+        if before is False and runs and runs[0].get("ok") is True:
+            print("已清除取消作业留下的假失败状态")
 
     config = json.loads((SCRIPT_DIR / "config.json").read_text(encoding="utf-8"))
     client = Bitfinex(key, secret)

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -387,22 +388,39 @@ def main() -> int:
     deadline = time.time() + loop_minutes * 60
     last_verbose = last_publish = 0.0
     failed = False
-    while True:
-        started = time.time()
-        verbose = started - last_verbose >= publish_every
-        if verbose:
-            last_verbose = started
-            config = load_config()  # 让长跑中改 config.json(例如 paused)也能生效
-        failed = run_once(client, config, dry_run, verbose)
-        if publish_in_loop and started - last_publish >= publish_every:
-            last_publish = started
-            try:
-                publish_dashboard()
-            except Exception as exc:  # noqa: BLE001 — 发布失败不该中断放贷
-                log(f"发布仪表板失败 — {exc}")
-        if time.time() + interval > deadline:
-            break
-        time.sleep(max(1.0, interval - (time.time() - started)))
+    # Actions 取消作业会发 SIGTERM;不要把它当成策略失败(退出码非 0 → 看板「最近失败」)
+    stop = {"flag": False}
+
+    def _request_stop(signum, _frame) -> None:
+        stop["flag"] = True
+        log(f"收到信号 {signum},本轮结束后正常退出")
+
+    signal.signal(signal.SIGTERM, _request_stop)
+    signal.signal(signal.SIGINT, _request_stop)
+
+    try:
+        while True:
+            started = time.time()
+            verbose = started - last_verbose >= publish_every
+            if verbose:
+                last_verbose = started
+                config = load_config()  # 让长跑中改 config.json(例如 paused)也能生效
+            failed = run_once(client, config, dry_run, verbose)
+            if publish_in_loop and started - last_publish >= publish_every:
+                last_publish = started
+                try:
+                    publish_dashboard()
+                except Exception as exc:  # noqa: BLE001 — 发布失败不该中断放贷
+                    log(f"发布仪表板失败 — {exc}")
+            if stop["flag"]:
+                log("已响应停止信号,正常结束")
+                return 0
+            if time.time() + interval > deadline:
+                break
+            time.sleep(max(1.0, interval - (time.time() - started)))
+    except KeyboardInterrupt:
+        log("收到 KeyboardInterrupt,正常结束")
+        return 0
     log("长跑结束" + ("(最后一轮有错误)" if failed else ""))
     return 1 if failed else 0
 
