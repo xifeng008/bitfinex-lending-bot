@@ -14,7 +14,7 @@
 
 ## 代码结构
 
-应用代码都在 `src/` 里，按职责分成四个子目录：生产包、测试、工具、前端源。根目录放说明、配置、GitHub Pages 的**发布输出** `docs/`（它不是源码，不能和 `src/` 里的应用代码同等看待），以及三个薄入口（只负责把 `src/` 加入路径并委托给 `lending.*`）。
+应用代码都在 `src/` 里，按职责分成四个子目录：生产包、测试、工具、前端源。根目录只放说明、配置、依赖声明、GitHub Actions 工作流，以及 GitHub Pages 的**发布输出** `docs/`（它不是源码，不能和 `src/` 里的应用代码同等看待；目录必须叫 `docs/`，因为分支部署只允许 `/` 或 `/docs`）。
 
 本机推荐在仓库根目录设置 `PYTHONPATH=src`（或先 `pip install -e .`），再用 `python -m` 启动：
 
@@ -24,14 +24,16 @@ PYTHONPATH=src python -m lending.publish     # 把账户数据与前端写进 do
 PYTHONPATH=src python -m lending.dashboard   # 本机只读看板（http://localhost:8899）
 ```
 
-根目录的 `bot.py` / `publish.py` / `dashboard.py` 仍然可用（`python bot.py` 等价于上面的 `python -m lending.bot`）。它们留下来是因为 GitHub Actions 工作流目前调用这两个文件名；改 `.github/workflows/` 需要 `workflow` 权限，所以这次没有改工作流。
+GitHub Actions 同样用 `PYTHONPATH=src python -m lending.bot` / `python -m lending.publish` 启动。
 
 ```
 .
-├── bot.py / publish.py / dashboard.py   # 薄入口（委托给 lending.*；Actions 仍调用它们）
-├── README.md / config.json / requirements.txt / pyproject.toml / pytest.ini
+├── README.md                            # 项目说明
+├── config.json                          # 放贷参数
+├── requirements.txt / pyproject.toml / pytest.ini
+├── .github/workflows/lending-bot.yml    # Actions 长跑与看板发布
 ├── src/                                 # 唯一的应用源码树
-│   ├── lending/                         # 生产代码包（推荐用 python -m lending.* 启动）
+│   ├── lending/                         # 生产代码包（用 python -m lending.* 启动）
 │   │   ├── bfx.py                       # REST 客户端、字段常量、日志、.env
 │   │   ├── pricing.py                   # 定价纯函数（无网络 I/O）
 │   │   ├── bot.py                       # 挂单编排与长跑循环
@@ -40,14 +42,14 @@ PYTHONPATH=src python -m lending.dashboard   # 本机只读看板（http://local
 │   ├── tests/                           # 单元测试
 │   ├── tools/                           # backtest / export_history
 │   └── web/                             # 公开看板前端源（index.html、css/、js/）
-└── docs/                                # GitHub Pages 发布输出（不是说明文档，见 docs/README.md）
+└── docs/                                # GitHub Pages 发布输出（必须叫 docs/，不是说明文档，见 docs/README.md）
     ├── index.html / css/ / js/          # 由 publish 从 src/web 复制
     └── data.json                        # 机器人写入的账户数据
 ```
 
 改公开看板请编辑 `src/web/`。发布脚本会把静态文件复制到 `docs/`，**不会**用源码覆盖较新的 `docs/data.json`。
 
-`docs/index.html`、`docs/css/`、`docs/js/` 与 `src/web/` 内容相同，但**不是可删的多余副本**：GitHub Pages 目前从分支的 `/docs` 目录发布；OAuth 令牌没有 `workflow` 权限，无法改成 Actions 部署后再把这些输出文件从版本库拿掉。在能改 Pages 部署方式之前，必须保留它们，否则公开看板会 404。
+`docs/` 必须保持这个名字：GitHub Pages 从分支部署时，源目录只允许仓库根 `/` 或 `/docs`。本仓库是 `master` + `/docs`，公开看板在 <https://xifeng008.github.io/bitfinex-lending-bot/>。`docs/index.html`、`docs/css/`、`docs/js/` 与 `src/web/` 内容相同，但**不是可删的多余副本**；改名或拿掉会导致公开看板 404。
 
 
 ---
