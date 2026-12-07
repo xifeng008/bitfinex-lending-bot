@@ -223,7 +223,7 @@ def remember_bands(symbol: str, bands: dict[int, list[float]]) -> None:
         _BANDS_CACHE[symbol] = {p: list(r) for p, r in bands.items()}
 
 # ----------------------------------------------------------------------------
-# 清算价:有量成交 + 7 天期订单簿借款深度,忽略廉价残留与无量高尾
+# 清算价:有量成交 + 7 天期最佳放贷 bid 封顶,忽略廉价残留与无量高尾
 # ----------------------------------------------------------------------------
 # 成交:(日利率%, 金额, 时间戳 ms)
 Fill = tuple[float, float, float]
@@ -351,20 +351,49 @@ def solid_borrow_rate(asks: list[BookLevel], fills: list[Fill], cfg: dict) -> fl
     return high
 
 
-def clearing_rate(fills: list[Fill], book_asks: list[BookLevel] | None,
-                  cfg: dict, now_ms: float | None = None) -> float | None:
-    """现货清算价:有量成交高点,与靠得近的 7 天期借款最优价取较高者。
+def best_lend_bid(bids: list[BookLevel], cfg: dict) -> float | None:
+    """7 天期放贷簿(AMOUNT>0)上有真实深度的最高价 = 现时可成交的竞争挂单价。
 
-    不用未成交的放贷挂单(高尾 0.037 或我们自己挂的 0.03)来定市场,
-    也不用订单簿上远离成交的廉价借款档。成交取不到时不要单独用订单簿
-    砸价(由呼叫端保证)。
+    借款方会先吃更低的放贷档;挂在这档之上(例如 1h 最高成交 0.0369,而最佳
+    bid 只有 0.036675)会一直没人买。深度不足的薄档忽略。
+    """
+    min_depth = float(cfg.get("clearing_bid_min_depth",
+                              cfg.get("clearing_book_min_depth", 1000)))
+    solid = [r for r, d in bids if d + 1e-12 >= min_depth]
+    if not solid:
+        # 没有够深的档时,退回任意有量的最高 bid(仍忽略完全空簿)
+        solid = [r for r, d in bids if d > 0]
+    if not solid:
+        return None
+    return max(solid)
+
+
+def hang_bid_rate(best_bid: float, cfg: dict) -> float:
+    """在最佳 bid 上略微让一档,抢队列;undercut 默认 0.000025%/日。"""
+    undercut = max(0.0, float(cfg.get("bid_undercut_daily_pct", 0.000025)))
+    return max(0.0, best_bid - undercut)
+
+
+def clearing_rate(fills: list[Fill], book_asks: list[BookLevel] | None,
+                  cfg: dict, now_ms: float | None = None,
+                  book_bids: list[BookLevel] | None = None) -> float | None:
+    """现货可成交清算价:有量成交/借款档,再封顶在 7 天期最佳放贷 bid。
+
+    1 小时成交高点若高于现时最佳 bid,不能拿来挂单(会挂在簿上方卖不掉)。
+    廉价借款残留与无量高尾仍忽略。成交 API 失败时不要单独用订单簿砸价
+    (由呼叫端保证不传入簿、不算清算)。
     """
     fill_high = meaningful_fill_high(fills, cfg, now_ms=now_ms)
     borrow = solid_borrow_rate(book_asks or [], fills, cfg) if book_asks else None
-    candidates = [x for x in (fill_high, borrow) if x is not None]
-    if not candidates:
-        return None
-    return max(candidates)
+    raw_candidates = [x for x in (fill_high, borrow) if x is not None]
+    raw = max(raw_candidates) if raw_candidates else None
+    bid = best_lend_bid(book_bids or [], cfg) if book_bids else None
+    if bid is not None:
+        capped = hang_bid_rate(bid, cfg)
+        if raw is None:
+            return capped
+        return min(raw, capped)
+    return raw
 
 
 def destination_rate(clearing: float | None, cfg: dict) -> float:
@@ -376,13 +405,17 @@ def destination_rate(clearing: float | None, cfg: dict) -> float:
 
 
 def offer_target(start_rate: float, age_minutes: float, clearing: float | None,
-                 cfg: dict) -> float:
-    """既有挂单的目标价:向上立刻跟上清算价,向下在 decay_minutes 内线性降到目标。
+                 cfg: dict, best_bid: float | None = None) -> float:
+    """既有挂单的目标价:向上立刻跟上;若已高于现时最佳 bid 则立刻降到可成交目标。
 
-    不会在一轮里从高价直接砍到新低;也不会掉到用户下限以下。
+    仍高于目标、但尚未越过最佳 bid 时,才按 decay_minutes 线性降到目标
+    (例如朝用户下限靠拢)。不会掉到用户下限以下。
     """
     dest = destination_rate(clearing, cfg)
     if start_rate <= dest:
+        return dest
+    # 挂在最佳 bid 上方 = 没人买;下一轮立刻降到 dest(已含 bid 封顶与下限)
+    if best_bid is not None and start_rate > best_bid + 1e-12:
         return dest
     decay = float(cfg.get("decay_minutes", 90))
     if decay <= 0 or age_minutes <= 0:

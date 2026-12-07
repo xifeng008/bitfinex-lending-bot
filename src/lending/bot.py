@@ -57,6 +57,7 @@ from lending.pricing import (
     _BANDS_CACHE,
     choose_pricing_bands,
     clamp_period,
+    best_lend_bid,
     clearing_rate,
     destination_rate,
     group_rates,
@@ -91,11 +92,12 @@ DEFAULT_DUST_INTERVAL_MINUTES = 45
 
 
 def load_pricing_market(client: Bitfinex, symbol: str, cfg: dict
-                       ) -> tuple[dict[int, list[float]] | None, dict, list]:
-    """取最近 band_hours 小时成交,以及 7 天期订单簿借款档。
+                       ) -> tuple[dict[int, list[float]] | None, dict, list, list]:
+    """取最近 band_hours 小时成交,以及 7 天期订单簿(放贷 bid + 借款 ask)。
 
-    成交取不到时回传 (None, {}, []),由呼叫端沿用缓存并跳过重挂;
-    绝不用订单簿单独把挂单砸到最优买价。订单簿只在成交成功时作为清算价补充。
+    成交取不到时回传 (None, {}, [], []),由呼叫端沿用缓存并跳过重挂;
+    绝不用订单簿单独把挂单砸到廉价档。订单簿只在成交成功时用来把清算价
+    封顶在现时最佳放贷 bid,避免挂在簿上方没人买。
     """
     hours = float(cfg.get("band_hours", 4))
     periods = tuple(sorted({clamp_period(p) for p in cfg.get("markets", [2, 7])}))
@@ -105,27 +107,28 @@ def load_pricing_market(client: Bitfinex, symbol: str, cfg: dict
         trades = client.public(f"trades/{symbol}/hist?limit={TRADES_LIMIT}&start={start}&sort=-1")
     except Exception as exc:  # noqa: BLE001 — 公开行情失败不该中断放贷,也不该砸到订单簿
         log(f"{symbol}: 取成交纪录失败,本轮不改用订单簿 — {exc}")
-        return None, {}, []
+        return None, {}, [], []
     if not isinstance(trades, list):
         log(f"{symbol}: 成交纪录格式异常({type(trades).__name__}),本轮不改用订单簿")
-        return None, {}, []
+        return None, {}, [], []
     bands = group_rates(trades, periods)
     fills = period_fills(trades, periods, now_ms=now_ms, window_ms=hours * 3_600_000)
     if not any(bands.values()) and not any(fills.values()):
         log(f"{symbol}: 近 {hours:g} 小时无可用成交,本轮不改用订单簿")
-        return None, {}, []
+        return None, {}, [], []
+    book_bids: list = []
     book_asks: list = []
     try:
         raw = client.public(f"book/{symbol}/P0?len=100")
-        _, book_asks = parse_funding_book(raw, MAX_PERIOD_DAYS)
+        book_bids, book_asks = parse_funding_book(raw, MAX_PERIOD_DAYS)
     except Exception as exc:  # noqa: BLE001 — 没有簿就只用成交清算
         log(f"{symbol}: 取订单簿失败,只用成交清算价 — {exc}")
-    return bands, fills, book_asks
+    return bands, fills, book_asks, book_bids
 
 
 def market_bands(client: Bitfinex, symbol: str, cfg: dict) -> dict[int, list[float]] | None:
     """兼容旧接口:只回传成交带。"""
-    bands, _, _ = load_pricing_market(client, symbol, cfg)
+    bands, *_ = load_pricing_market(client, symbol, cfg)
     return bands
 
 
@@ -325,16 +328,18 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
     # 已使用的 credits 不会被这条路径碰到。
     close_unused_loans_below_floor(client, symbol, currency, cfg, dry_run)
 
-    fresh_bands, fills_by_period, book_asks = load_pricing_market(client, symbol, cfg)
+    fresh_bands, fills_by_period, book_asks, book_bids = load_pricing_market(client, symbol, cfg)
     if fresh_bands is not None:
         remember_bands(symbol, fresh_bands)
     bands, bands_mode = choose_pricing_bands(fresh_bands, _BANDS_CACHE.get(symbol))
     spike = spike_rate(client, symbol, cfg)
     # 清算价只在成交新鲜时计算;成交失败绝不用订单簿单独砸价。
     clearing = None
+    live_bid = None
     if bands_mode == "fresh":
         fills7 = fills_by_period.get(MAX_PERIOD_DAYS) or []
-        clearing = clearing_rate(fills7, book_asks, cfg, now_ms=now_ms)
+        live_bid = best_lend_bid(book_bids, cfg) if book_bids else None
+        clearing = clearing_rate(fills7, book_asks, cfg, now_ms=now_ms, book_bids=book_bids)
     dest = destination_rate(clearing, cfg)
     clearing_by_market = {MAX_PERIOD_DAYS: clearing} if clearing is not None else {}
     if bands_mode == "cached":
@@ -349,7 +354,8 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
             f"{p}天 {percentile(r, 40):.4f}~{percentile(r, 90):.4f}%/日({len(r)}笔)"
             for p, r in sorted(bands.items()) if r)
         extra = (f"清算 {clearing:.4f}%/日" if clearing is not None else "清算暂无")
-        log(f"{currency}: 成交带({src}) {desc};{extra},挂单目标 {dest:.4f}%/日"
+        bid_s = (f",最佳bid {live_bid:.4f}%/日" if live_bid is not None else "")
+        log(f"{currency}: 成交带({src}) {desc};{extra}{bid_s},挂单目标 {dest:.4f}%/日"
             f"(下限 {float(cfg.get('min_daily_rate_pct', 0)):.4f}%/日);尖峰锁仓门槛 {spike:.4f}%/日")
 
     # 1. 既有挂单:依年龄递减目标价,偏高就撤单重挂(新单继承年龄);
@@ -380,7 +386,7 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
             market = restore_to
         # 7 天期清算价;没有清算时仍按用户下限挂,绝不因成交失败改用订单簿最优价
         market_clearing = clearing if market >= MAX_PERIOD_DAYS else clearing
-        target = offer_target(start_rate, age_min, market_clearing, cfg)
+        target = offer_target(start_rate, age_min, market_clearing, cfg, best_bid=live_bid)
         if not switch and restore_to is None and rate_now <= target * (1 + tol):
             continue
         amount = abs(float(offer[O_AMOUNT]))

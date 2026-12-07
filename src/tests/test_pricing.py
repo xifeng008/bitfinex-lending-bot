@@ -224,8 +224,10 @@ def test_should_consolidate_dust_rate_limit_and_age_gate():
 
 # ---- 清算价算法(有量成交 + 订单簿,0.03 下限,衰减不砍到底) ----
 from lending.pricing import (
+    best_lend_bid,
     clearing_rate,
     destination_rate,
+    hang_bid_rate,
     meaningful_fill_high,
     offer_target,
     parse_funding_book,
@@ -292,7 +294,7 @@ def test_stale_high_tail_ignored_after_break():
 def test_offers_decay_rather_than_instant_dump():
     clearing = 0.020
     floor = 0.0322
-    # 刚挂在 0.037 时不能一轮砍到下限
+    # 无最佳 bid 时:刚挂在 0.037 不能一轮砍到下限,按 decay 靠拢
     assert abs(offer_target(0.037, 0, clearing, CLR) - 0.037) < 1e-9
     mid = offer_target(0.037, 45, clearing, CLR)
     assert abs(mid - (0.037 - (0.037 - floor) * 0.5)) < 1e-9
@@ -353,3 +355,77 @@ def test_should_close_only_unused_loans_below_floor():
     assert should_close_unused_loan(True, 0.03066995890410959, floor) is False
     assert should_close_unused_loan(True, 0.022317, floor) is False
     assert should_close_unused_loan(True, 0.03, floor) is False
+
+
+def test_clearing_capped_at_live_best_bid():
+    """1h 最高成交若高于现时最佳 bid,挂单目标封顶在 bid(略微 undercut),不再卡在卖不掉的高价。"""
+    fills, now = _fills([(0.0360, 2000, 8), (0.0369, 4000, 4), (0.0369, 3000, 1)])
+    bids = [(0.036675, 5246.0), (0.0341, 160.0)]
+    # 无 bid 时仍会跟到接近 0.0369
+    uncapped = clearing_rate(fills, [], CLR, now_ms=now, book_bids=None)
+    assert uncapped is not None and uncapped >= 0.0368
+    capped = clearing_rate(fills, [], CLR, now_ms=now, book_bids=bids)
+    assert capped is not None
+    assert capped <= 0.036675
+    assert abs(capped - hang_bid_rate(0.036675, CLR)) < 1e-12
+    dest = destination_rate(capped, CLR)
+    assert dest > 0.0322
+    assert dest <= 0.036675
+    plan = plan_new_offers(2023.26, {7: [0.036, 0.0369]}, 0.05, CLR, clearing_by_market={7: capped})
+    assert plan and all(abs(rate - dest) < 1e-12 and market == 7 for _, rate, _, market in plan)
+
+
+def test_stale_1h_high_ignored_when_above_bid():
+    fills, now = _fills([
+        (0.0369, 5000, 25),  # 窗口内还有量,但已高于现时 bid
+        (0.0350, 230, 10),
+        (0.0337, 150, 5),
+    ])
+    bids = [(0.036675, 2980.0)]
+    high = meaningful_fill_high(fills, CLR, now_ms=now)
+    assert high is not None and high >= 0.0368  # 成交高点仍看见 0.0369
+    clearing = clearing_rate(fills, [], CLR, now_ms=now, book_bids=bids)
+    assert clearing is not None and clearing <= 0.036675
+    assert clearing < high
+
+
+def test_prompt_reprice_when_offer_above_best_bid():
+    """挂在最佳 bid 上方时下一轮立刻降到可成交目标,不等 90 分钟衰减。"""
+    bid = 0.036675
+    clearing = hang_bid_rate(bid, CLR)  # ~0.03665
+    # age=0 也立刻降
+    assert abs(offer_target(0.0369, 0, clearing, CLR, best_bid=bid) - destination_rate(clearing, CLR)) < 1e-12
+    assert abs(offer_target(0.0369, 5, clearing, CLR, best_bid=bid) - destination_rate(clearing, CLR)) < 1e-12
+    # 仍高于目标但未越过 bid:继续衰减(例如从 bid 降到下限)
+    soft = offer_target(0.0366, 0, 0.020, CLR, best_bid=bid)
+    assert abs(soft - 0.0366) < 1e-12  # age 0,无越过 bid,先不动
+    mid = offer_target(0.0366, 45, 0.020, CLR, best_bid=bid)
+    assert mid < 0.0366 and mid > 0.0322
+
+
+def test_floor_still_applied_last_with_bid_cap():
+    fills, now = _fills([(0.0197, 3000, 3), (0.0200, 5000, 2)])
+    bids = [(0.0210, 5000.0)]  # bid 也低于下限
+    clearing = clearing_rate(fills, [], CLR, now_ms=now, book_bids=bids)
+    assert clearing is not None and clearing <= 0.0210
+    assert abs(destination_rate(clearing, CLR) - 0.0322) < 1e-9
+    # bid 高于下限时跟 bid(封顶后)
+    fills2, now2 = _fills([(0.0400, 5000, 2)])
+    bids2 = [(0.036675, 3000.0)]
+    c2 = clearing_rate(fills2, [], CLR, now_ms=now2, book_bids=bids2)
+    d2 = destination_rate(c2, CLR)
+    assert 0.0322 < d2 <= 0.036675
+
+
+def test_api_failure_guard_no_book_only_crash():
+    """成交失败时呼叫端不传入簿;clearing_rate 在无成交+无簿时回 None,destination 落在下限。"""
+    assert clearing_rate([], None, CLR, now_ms=1_000_000_000) is None
+    assert clearing_rate([], [], CLR, now_ms=1_000_000_000, book_bids=[]) is None
+    # 即便误传入廉价簿,没有成交时也不该只靠廉价 ask 定价;bid 可提供上限参考但
+    # 呼叫端在成交失败时根本不会走到这里。有 bid 无成交时允许用 bid(成交 API 已成功)。
+    # 无成交中枢时 solid_borrow 无法判断「廉价残留」,有深度就会返回;呼叫端成交失败时不传簿
+    assert solid_borrow_rate([(0.01011, 144217.0)], [(0.0200, 5000, 1_000_000_000)], CLR) is None
+    assert best_lend_bid([(0.036675, 5246.0)], CLR) == 0.036675
+    # 成交成功但无 meaningful fill、只有 bid → 用 hang_bid
+    c = clearing_rate([], [], CLR, now_ms=1_000_000_000, book_bids=[(0.036675, 5246.0)])
+    assert abs(c - hang_bid_rate(0.036675, CLR)) < 1e-12
