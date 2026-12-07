@@ -232,6 +232,7 @@ from lending.pricing import (
     offer_target,
     parse_funding_book,
     period_fills,
+    preferred_hang_rate,
     should_close_unused_loan,
     solid_borrow_rate,
 )
@@ -429,3 +430,65 @@ def test_api_failure_guard_no_book_only_crash():
     # 成交成功但无 meaningful fill、只有 bid → 用 hang_bid
     c = clearing_rate([], [], CLR, now_ms=1_000_000_000, book_bids=[(0.036675, 5246.0)])
     assert abs(c - hang_bid_rate(0.036675, CLR)) < 1e-12
+
+
+
+PREF = dict(CLR, preferred_daily_rate_pct=0.035)
+
+
+def test_preferred_hang_caps_above_035_even_if_bid_is_higher():
+    """用户要挂 0.035,不再跟着 0.0367/0.0369 的最佳 bid 往上挂。"""
+    assert preferred_hang_rate(PREF) == 0.035
+    assert preferred_hang_rate(CLR) is None
+    fills, now = _fills([(0.0360, 2000, 8), (0.0369, 4000, 4), (0.0369, 3000, 1)])
+    bids = [(0.0369, 759.0), (0.0367, 2023.24)]
+    clearing = clearing_rate(fills, [], PREF, now_ms=now, book_bids=bids)
+    assert clearing is not None and clearing > 0.035  # 市价/bid 仍高于偏好
+    dest = destination_rate(clearing, PREF)
+    assert abs(dest - 0.035) < 1e-12
+    plan = plan_new_offers(2023.24, {7: [0.0367, 0.0369]}, 0.05, PREF, clearing_by_market={7: clearing})
+    assert plan and all(abs(rate - 0.035) < 1e-12 and market == 7 and period == 7
+                        for _, rate, period, market in plan)
+
+
+def test_preferred_still_capped_by_live_bid_when_bid_below_035():
+    """最佳 bid 低于 0.035 时跟 bid(略微 undercut),不挂在簿上方。"""
+    fills, now = _fills([(0.0340, 3000, 3), (0.0342, 2000, 1)])
+    bids = [(0.0340, 5000.0)]
+    clearing = clearing_rate(fills, [], PREF, now_ms=now, book_bids=bids)
+    assert clearing is not None
+    assert clearing <= 0.0340
+    assert abs(clearing - hang_bid_rate(0.0340, PREF)) < 1e-12
+    dest = destination_rate(clearing, PREF)
+    assert dest > 0.0322
+    assert dest <= 0.0340
+    assert dest < 0.035
+
+
+def test_preferred_floor_still_applied_last():
+    fills, now = _fills([(0.0197, 3000, 3), (0.0200, 5000, 2)])
+    bids = [(0.0210, 5000.0)]
+    clearing = clearing_rate(fills, [], PREF, now_ms=now, book_bids=bids)
+    assert abs(destination_rate(clearing, PREF) - 0.0322) < 1e-9
+    # 无行情时默认挂偏好价(仍不低于下限)
+    assert abs(destination_rate(None, PREF) - 0.035) < 1e-12
+    assert abs(destination_rate(None, CLR) - 0.0322) < 1e-12
+
+
+def test_prompt_reprice_down_to_preferred_from_0367():
+    """已挂 0.0367、即便低于最佳 bid 0.0369,下一轮也立刻降到 0.035,不等衰减。"""
+    bid = 0.0369
+    clearing = hang_bid_rate(bid, PREF)  # ~0.036875,高于偏好
+    dest = destination_rate(clearing, PREF)
+    assert abs(dest - 0.035) < 1e-12
+    assert abs(offer_target(0.0367, 0, clearing, PREF, best_bid=bid) - 0.035) < 1e-12
+    assert abs(offer_target(0.0369, 5, clearing, PREF, best_bid=bid) - 0.035) < 1e-12
+    # 已按 0.035 挂出、市场走弱:不立刻砍到下限,按 decay 靠拢
+    soft = offer_target(0.035, 0, 0.020, PREF, best_bid=None)
+    assert abs(soft - 0.035) < 1e-12
+    mid = offer_target(0.035, 45, 0.020, PREF, best_bid=None)
+    assert abs(mid - (0.035 - (0.035 - 0.0322) * 0.5)) < 1e-9
+    assert mid > 0.0322
+    assert abs(offer_target(0.035, 90, 0.020, PREF, best_bid=None) - 0.0322) < 1e-12
+    for age in (0, 1, 15, 45, 89, 90, 200):
+        assert offer_target(0.035, age, 0.020, PREF) >= 0.0322 - 1e-12

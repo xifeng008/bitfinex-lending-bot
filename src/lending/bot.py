@@ -355,7 +355,9 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
             for p, r in sorted(bands.items()) if r)
         extra = (f"清算 {clearing:.4f}%/日" if clearing is not None else "清算暂无")
         bid_s = (f",最佳bid {live_bid:.4f}%/日" if live_bid is not None else "")
-        log(f"{currency}: 成交带({src}) {desc};{extra}{bid_s},挂单目标 {dest:.4f}%/日"
+        pref = cfg.get("preferred_daily_rate_pct")
+        pref_s = (f",偏好 {float(pref):.4f}%/日" if pref not in (None, "") else "")
+        log(f"{currency}: 成交带({src}) {desc};{extra}{bid_s}{pref_s},挂单目标 {dest:.4f}%/日"
             f"(下限 {float(cfg.get('min_daily_rate_pct', 0)):.4f}%/日);尖峰锁仓门槛 {spike:.4f}%/日")
 
     # 1. 既有挂单:依年龄递减目标价,偏高就撤单重挂(新单继承年龄);

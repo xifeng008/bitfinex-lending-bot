@@ -66,7 +66,11 @@ def target_rate(rates: list[float], cfg: dict, age_minutes: float, rung: int = 0
     rate = percentile(rates, q)
     if rates:
         rate = min(rate, max(rates))
-    return max(rate, float(cfg.get("min_daily_rate_pct", 0.0)))
+    rate = max(rate, float(cfg.get("min_daily_rate_pct", 0.0)))
+    preferred = preferred_hang_rate(cfg)
+    if preferred is not None:
+        rate = min(rate, max(preferred, float(cfg.get("min_daily_rate_pct", 0.0))))
+    return rate
 
 
 def split_amount(available: float, cfg: dict) -> list[float]:
@@ -396,25 +400,51 @@ def clearing_rate(fills: list[Fill], book_asks: list[BookLevel] | None,
     return raw
 
 
+def preferred_hang_rate(cfg: dict) -> float | None:
+    """用户选定的偏好挂单价(日利率%)。<=0 或未设表示不封顶、不作为默认挂价。"""
+    raw = cfg.get("preferred_daily_rate_pct")
+    if raw is None or raw == "":
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if value <= 0:
+        return None
+    return value
+
+
 def destination_rate(clearing: float | None, cfg: dict) -> float:
-    """最终要靠拢的利率:用户下限与清算价取高。从未低于 min_daily_rate_pct。"""
+    """最终要靠拢的利率:清算价先封在 preferred_daily_rate_pct,再与下限取高。
+
+    用户偏好挂价(当前 0.035)是「起始/上限」,不会为了追 7 天期最高 bid
+    或 1h 高点而挂得更高;若现时最佳 bid 更低,则跟 bid,以免挂在簿上方。
+    从未低于 min_daily_rate_pct。
+    """
     floor = float(cfg.get("min_daily_rate_pct", 0.0))
+    preferred = preferred_hang_rate(cfg)
     if clearing is None:
-        return floor
-    return max(floor, clearing)
+        return max(floor, preferred) if preferred is not None else floor
+    rate = clearing
+    if preferred is not None:
+        rate = min(rate, preferred)
+    return max(floor, rate)
 
 
 def offer_target(start_rate: float, age_minutes: float, clearing: float | None,
                  cfg: dict, best_bid: float | None = None) -> float:
-    """既有挂单的目标价:向上立刻跟上;若已高于现时最佳 bid 则立刻降到可成交目标。
+    """既有挂单的目标价:向上立刻跟上;高于偏好挂价或现时最佳 bid 则立刻降到目标。
 
-    仍高于目标、但尚未越过最佳 bid 时,才按 decay_minutes 线性降到目标
-    (例如朝用户下限靠拢)。不会掉到用户下限以下。
+    已按偏好价(如 0.035)挂出、市场走弱时,才按 decay_minutes 线性降到下限,
+    不会一轮砍到下限以下。
     """
     dest = destination_rate(clearing, cfg)
     if start_rate <= dest:
         return dest
-    # 挂在最佳 bid 上方 = 没人买;下一轮立刻降到 dest(已含 bid 封顶与下限)
+    preferred = preferred_hang_rate(cfg)
+    # 高于用户偏好挂价(0.0367 vs 0.035)或挂在最佳 bid 上方:下一轮立刻降到 dest
+    if preferred is not None and start_rate > preferred + 1e-12:
+        return dest
     if best_bid is not None and start_rate > best_bid + 1e-12:
         return dest
     decay = float(cfg.get("decay_minutes", 90))
