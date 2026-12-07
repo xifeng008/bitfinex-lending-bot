@@ -62,6 +62,12 @@ jobs:
           exit "$code"
 
       # 就算機器人失敗也產生看板,讓儀表板看得到錯誤 log
+      # cancelled() 只能用在 if:,不能写进 env 表达式,否则整个 workflow 无法 dispatch
+      - name: Note job cancelled
+        id: cancel_flag
+        if: cancelled()
+        run: echo "cancelled=1" >> "$GITHUB_OUTPUT"
+
       - name: Build dashboard
         id: publish
         if: always()
@@ -71,7 +77,7 @@ jobs:
           DASHBOARD_PASSWORD: ${{ secrets.DASHBOARD_PASSWORD }}
           BOT_EXIT: ${{ steps.bot.outputs.exit_code || '1' }}
           # 作业被取消 / SIGTERM 时不要把这一轮记成「最近失败」
-          BOT_CANCELLED: ${{ cancelled() }}
+          BOT_CANCELLED: ${{ steps.cancel_flag.outputs.cancelled }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
         run: PYTHONPATH=src python -m lending.publish
 
