@@ -84,6 +84,9 @@ OFFER_START_RATE: dict[int, float] = {}
 # 每个币别上次「零头并单」的时间戳(epoch 秒)。每分钟为 0.01 撤单重挂会丢掉簿上排队位置,
 # 还会清掉 OFFER_BORN 让新单从 start_percentile 重来。
 LAST_DUST_AT: dict[str, float] = {}
+# 交易所拒绝收回的未使用贷款 ID → 下次可再试的时间(epoch 秒)
+CLOSE_FAIL_UNTIL: dict[int, float] = {}
+CLOSE_RETRY_SECONDS = 6 * 3600
 DEFAULT_DUST_INTERVAL_MINUTES = 45
 
 
@@ -266,9 +269,13 @@ def close_unused_loans_below_floor(client: Bitfinex, symbol: str, currency: str,
             continue
         if should_close_unused_loan(used=False, rate_pct=rate_pct, floor_pct=floor):
             to_close.append((oid, rate_pct, amount, period))
-    log(f"{currency}: 未使用贷款 {len(loans)} 笔,其中 {len(to_close)} 笔低于下限 {floor:.4f}%/日,将收回后按 7 天重挂")
+    now = time.time()
+    pending = [(oid, r, a, p) for oid, r, a, p in to_close if now >= CLOSE_FAIL_UNTIL.get(oid, 0)]
+    skipped = len(to_close) - len(pending)
+    log(f"{currency}: 未使用贷款 {len(loans)} 笔,其中 {len(to_close)} 笔低于下限 {floor:.4f}%/日"
+        + (f",{skipped} 笔近期已拒收回、暂不重试" if skipped else ",将收回后按 7 天重挂"))
     closed = 0
-    for oid, rate_pct, amount, period in to_close:
+    for oid, rate_pct, amount, period in pending:
         log(f"{currency}: 收回未使用贷款 #{oid} — {amount:.2f} @ {rate_pct:.4f}%/日,{period} 天"
             f"(低于下限 {floor:.4f}%/日)")
         if not dry_run:
@@ -278,12 +285,18 @@ def close_unused_loans_below_floor(client: Bitfinex, symbol: str, currency: str,
                 text = resp[7] if isinstance(resp, list) and len(resp) > 7 else resp
                 if status != "SUCCESS":
                     log(f"{currency}: 收回未使用贷款 #{oid} 失败 — {status}: {text}")
+                    CLOSE_FAIL_UNTIL[oid] = now + CLOSE_RETRY_SECONDS
                     continue
                 time.sleep(1)
             except Exception as exc:  # noqa: BLE001 — 单笔失败不阻断其余
                 log(f"{currency}: 收回未使用贷款 #{oid} 失败 — {exc}")
+                msg = str(exc)
+                # 放贷方通常不能提前撤回已成交未使用贷款;避免每分钟打 10 次 500
+                if "could not be closed" in msg.lower() or "10001" in msg:
+                    CLOSE_FAIL_UNTIL[oid] = now + CLOSE_RETRY_SECONDS
                 continue
         closed += 1
+        CLOSE_FAIL_UNTIL.pop(oid, None)
     return closed
 
 
