@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import math
 
-from lending.bfx import MAX_PERIOD_DAYS, MIN_PERIOD_DAYS, PT_PERIOD, PT_RATE
+from lending.bfx import MAX_PERIOD_DAYS, MIN_PERIOD_DAYS, PT_AMOUNT, PT_MTS, PT_PERIOD, PT_RATE
 
 def clamp_period(days) -> int:
     """天期硬性限制在 [MIN_PERIOD_DAYS, MAX_PERIOD_DAYS],config 设错也不会锁仓超过一周。"""
@@ -136,15 +136,24 @@ def restore_long_market(market: int, bands: dict[int, list[float]], cfg: dict) -
 
 
 def plan_new_offers(available: float, bands: dict[int, list[float]], spike_rate_pct: float,
-                    cfg: dict) -> list[tuple[float, float, int, int]]:
+                    cfg: dict, clearing_by_market: dict[int, float] | None = None,
+                    ) -> list[tuple[float, float, int, int]]:
     """新资金的挂单计划:[(金额, 日利率%, 天期, 定价市场), ...]。
 
     多个市场都有成交时,按 fast_fill_share(默认 0)把约 share 比例的新资金挂到较短天期
     市场(通常 2 天),其余挂到目标价较高的市场(通常 7 天)。share=0 时每笔都挑目标价
     最高的市场;share=1 时全部走短天期。只有一个市场有成交时,行为与旧版相同。
+    若传入 clearing_by_market,利率改用该市场清算价与用户下限(destination_rate),
+    不再用成交带分位。
     """
     amounts = split_amount(available, cfg)
     active = {market: rates for market, rates in bands.items() if rates}
+    # 关闭短天期切换时,有清算/下限就强制走 7 天,即使 7 天带暂时为空
+    if (clearing_by_market is not None and MAX_PERIOD_DAYS in clearing_by_market
+            and float(cfg.get("switch_to_short_after_minutes", 45)) <= 0
+            and float(cfg.get("fast_fill_share", 0)) <= 0):
+        dest = destination_rate(clearing_by_market.get(MAX_PERIOD_DAYS), cfg)
+        active[MAX_PERIOD_DAYS] = active.get(MAX_PERIOD_DAYS) or [dest]
     if not amounts or not active:
         return []
 
@@ -153,6 +162,8 @@ def plan_new_offers(available: float, bands: dict[int, list[float]], spike_rate_
     assert short is not None  # active 非空
 
     def highest_market(rung: int) -> int:
+        if clearing_by_market:
+            return max(active, key=lambda m: destination_rate(clearing_by_market.get(m), cfg) if m in clearing_by_market else target_rate(active[m], cfg, 0.0, rung))
         return max(active, key=lambda m: target_rate(active[m], cfg, 0.0, rung))
 
     total = sum(amounts)
@@ -161,7 +172,11 @@ def plan_new_offers(available: float, bands: dict[int, list[float]], spike_rate_
     plan: list[tuple[float, float, int, int]] = []
 
     for rung, amount in enumerate(amounts):
-        if len(active) == 1 or share <= 0:
+        if (clearing_by_market is not None and MAX_PERIOD_DAYS in clearing_by_market
+                and float(cfg.get("switch_to_short_after_minutes", 45)) <= 0
+                and share <= 0 and MAX_PERIOD_DAYS in active):
+            market = MAX_PERIOD_DAYS
+        elif len(active) == 1 or share <= 0:
             market = highest_market(rung)
         elif share >= 1:
             market = short
@@ -171,7 +186,10 @@ def plan_new_offers(available: float, bands: dict[int, list[float]], spike_rate_
         else:
             market = highest_market(rung)
 
-        rate = target_rate(active[market], cfg, 0.0, rung)
+        if clearing_by_market and market in clearing_by_market:
+            rate = destination_rate(clearing_by_market[market], cfg)
+        else:
+            rate = target_rate(active[market], cfg, 0.0, rung)
         plan.append((amount, rate, pick_period(rate, market, spike_rate_pct, cfg), market))
     return plan
 
@@ -203,3 +221,172 @@ def choose_pricing_bands(
 def remember_bands(symbol: str, bands: dict[int, list[float]]) -> None:
     if any(bands.values()):
         _BANDS_CACHE[symbol] = {p: list(r) for p, r in bands.items()}
+
+# ----------------------------------------------------------------------------
+# 清算价:有量成交 + 7 天期订单簿借款深度,忽略廉价残留与无量高尾
+# ----------------------------------------------------------------------------
+# 成交:(日利率%, 金额, 时间戳 ms)
+Fill = tuple[float, float, float]
+# 订单簿档:(日利率%, 深度金额)
+BookLevel = tuple[float, float]
+
+
+def period_fills(trades: list, periods: tuple[int, ...],
+                 now_ms: float | None = None, window_ms: float | None = None,
+                 ) -> dict[int, list[Fill]]:
+    """把公开成交整理成 {天期: [(日利率%, 金额, mts), ...]}。"""
+    out: dict[int, list[Fill]] = {p: [] for p in periods}
+    for t in trades:
+        try:
+            p = int(t[PT_PERIOD])
+            rate = abs(float(t[PT_RATE])) * 100
+            amount = abs(float(t[PT_AMOUNT]))
+            mts = float(t[PT_MTS])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if p not in out or not rate or amount <= 0:
+            continue
+        if window_ms is not None and now_ms is not None and mts < now_ms - window_ms:
+            continue
+        out[p].append((rate, amount, mts))
+    return out
+
+
+def volume_weighted_median(fills: list[Fill]) -> float | None:
+    if not fills:
+        return None
+    items = sorted(fills, key=lambda x: x[0])
+    half = sum(a for _, a, _ in items) / 2.0
+    acc = 0.0
+    for rate, amount, _ in items:
+        acc += amount
+        if acc >= half:
+            return rate
+    return items[-1][0]
+
+
+def _bucket_rate(rate_pct: float, step: float = 0.0001) -> float:
+    return round(round(rate_pct / step) * step, 6)
+
+
+def meaningful_fill_high(fills: list[Fill], cfg: dict, now_ms: float | None = None) -> float | None:
+    """最近窗口里「真正有量」的最高成交利率。
+
+    丢掉:廉价残留成交(明显低于成交量加权中位)、成交量太小的价位、
+    以及只在较旧时段出现、近 clearing_live_minutes 分钟已无量的高尾。
+    """
+    if not fills:
+        return None
+    min_vol = float(cfg.get("clearing_min_volume", 500))
+    share = float(cfg.get("clearing_min_volume_share", 0.05))
+    live_min = float(cfg.get("clearing_live_minutes", 20))
+    outlier = float(cfg.get("clearing_outlier_below", 0.15))
+    now = now_ms if now_ms is not None else max(mts for *_, mts in fills)
+
+    median = volume_weighted_median(fills)
+    core = fills
+    if median is not None and outlier > 0:
+        floor = median * (1.0 - outlier)
+        core = [f for f in fills if f[0] >= floor]
+    if not core:
+        core = fills
+
+    total = sum(a for _, a, _ in core)
+    if total <= 0:
+        return None
+    threshold = max(min_vol, total * share)
+    buckets: dict[float, float] = {}
+    live: dict[float, float] = {}
+    live_cut = now - live_min * 60_000
+    for rate, amount, mts in core:
+        key = _bucket_rate(rate)
+        buckets[key] = buckets.get(key, 0.0) + amount
+        if mts >= live_cut:
+            live[key] = live.get(key, 0.0) + amount
+
+    meaningful = {r for r, vol in buckets.items() if vol + 1e-12 >= threshold}
+    if not meaningful:
+        # 没有任何价位够量时,退回核心成交里金额最大的桶,仍忽略廉价残留
+        meaningful = {max(buckets, key=buckets.get)} if buckets else set()
+    live_ok = {r for r in meaningful if live.get(r, 0.0) + 1e-12 >= min(min_vol, threshold)}
+    use = live_ok or meaningful  # 近端完全无量时才退回整个窗口的有效价
+    if not use:
+        return None
+    return max(use)
+
+
+def parse_funding_book(book: list, period: int) -> tuple[list[BookLevel], list[BookLevel]]:
+    """拆出指定天期的买/卖档。AMOUNT>0 为放贷挂单(bid),AMOUNT<0 为借款需求(ask)。"""
+    bids: list[BookLevel] = []
+    asks: list[BookLevel] = []
+    if not isinstance(book, list):
+        return bids, asks
+    for row in book:
+        try:
+            rate = abs(float(row[0])) * 100
+            per = int(row[1])
+            amount = float(row[3])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if per != period or not rate:
+            continue
+        if amount > 0:
+            bids.append((rate, amount))
+        elif amount < 0:
+            asks.append((rate, abs(amount)))
+    return bids, asks
+
+
+def solid_borrow_rate(asks: list[BookLevel], fills: list[Fill], cfg: dict) -> float | None:
+    """7 天期借款档里有深度的最高价;远离成交中枢的廉价残留不采用。"""
+    min_depth = float(cfg.get("clearing_book_min_depth", 1000))
+    outlier = float(cfg.get("clearing_outlier_below", 0.15))
+    solid = [r for r, d in asks if d + 1e-12 >= min_depth]
+    if not solid:
+        return None
+    high = max(solid)
+    median = volume_weighted_median(fills)
+    if median is not None and outlier > 0 and high < median * (1.0 - outlier):
+        return None
+    return high
+
+
+def clearing_rate(fills: list[Fill], book_asks: list[BookLevel] | None,
+                  cfg: dict, now_ms: float | None = None) -> float | None:
+    """现货清算价:有量成交高点,与靠得近的 7 天期借款最优价取较高者。
+
+    不用未成交的放贷挂单(高尾 0.037 或我们自己挂的 0.03)来定市场,
+    也不用订单簿上远离成交的廉价借款档。成交取不到时不要单独用订单簿
+    砸价(由呼叫端保证)。
+    """
+    fill_high = meaningful_fill_high(fills, cfg, now_ms=now_ms)
+    borrow = solid_borrow_rate(book_asks or [], fills, cfg) if book_asks else None
+    candidates = [x for x in (fill_high, borrow) if x is not None]
+    if not candidates:
+        return None
+    return max(candidates)
+
+
+def destination_rate(clearing: float | None, cfg: dict) -> float:
+    """最终要靠拢的利率:用户下限与清算价取高。从未低于 min_daily_rate_pct。"""
+    floor = float(cfg.get("min_daily_rate_pct", 0.0))
+    if clearing is None:
+        return floor
+    return max(floor, clearing)
+
+
+def offer_target(start_rate: float, age_minutes: float, clearing: float | None,
+                 cfg: dict) -> float:
+    """既有挂单的目标价:向上立刻跟上清算价,向下在 decay_minutes 内线性降到目标。
+
+    不会在一轮里从高价直接砍到新低;也不会掉到用户下限以下。
+    """
+    dest = destination_rate(clearing, cfg)
+    if start_rate <= dest:
+        return dest
+    decay = float(cfg.get("decay_minutes", 90))
+    if decay <= 0 or age_minutes <= 0:
+        return max(start_rate, dest)
+    frac = min(1.0, age_minutes / decay)
+    return start_rate - (start_rate - dest) * frac
+

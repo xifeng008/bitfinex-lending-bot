@@ -52,9 +52,13 @@ from lending.pricing import (
     _BANDS_CACHE,
     choose_pricing_bands,
     clamp_period,
-    decayed_percentile,
+    clearing_rate,
+    destination_rate,
     group_rates,
+    offer_target,
+    parse_funding_book,
     percentile,
+    period_fills,
     pick_period,
     plan_new_offers,
     remember_bands,
@@ -69,35 +73,50 @@ from lending.pricing import (
 # 递减定价才不会每次重挂都从最高分位重来。只存在内存里,长跑模式下跨轮有效。
 OFFER_BORN: dict[int, float] = {}
 OFFER_MARKET: dict[int, int] = {}
+# 挂单开始衰减时的利率。撤单重挂要继承,向下才不会一轮砍到底。
+OFFER_START_RATE: dict[int, float] = {}
 # 每个币别上次「零头并单」的时间戳(epoch 秒)。每分钟为 0.01 撤单重挂会丢掉簿上排队位置,
 # 还会清掉 OFFER_BORN 让新单从 start_percentile 重来。
 LAST_DUST_AT: dict[str, float] = {}
 DEFAULT_DUST_INTERVAL_MINUTES = 45
 
 
-def market_bands(client: Bitfinex, symbol: str, cfg: dict) -> dict[int, list[float]] | None:
-    """最近 band_hours 小时内、各定价市场(天期)的实际成交利率分布。
+def load_pricing_market(client: Bitfinex, symbol: str, cfg: dict
+                       ) -> tuple[dict[int, list[float]] | None, dict, list]:
+    """取最近 band_hours 小时成交,以及 7 天期订单簿借款档。
 
-    不能用 FRR(含过去锁仓的长天期高利单,系统性高于当下成交价,挂那里不会成交),
-    也不能用订单簿最低报价(等于当全市场最便宜的钱)。只有「真的成交过的价」能用。
-    取不到(HTTP 5xx/逾时、空资料、格式异常)时回传 None,由呼叫端沿用进程内上一份
-    成交带,并跳过本轮向下重挂;绝不再退回订单簿最佳报价。
+    成交取不到时回传 (None, {}, []),由呼叫端沿用缓存并跳过重挂;
+    绝不用订单簿单独把挂单砸到最优买价。订单簿只在成交成功时作为清算价补充。
     """
     hours = float(cfg.get("band_hours", 4))
     periods = tuple(sorted({clamp_period(p) for p in cfg.get("markets", [2, 7])}))
-    start = int(time.time() * 1000 - hours * 3_600_000)
+    now_ms = time.time() * 1000
+    start = int(now_ms - hours * 3_600_000)
     try:
         trades = client.public(f"trades/{symbol}/hist?limit={TRADES_LIMIT}&start={start}&sort=-1")
     except Exception as exc:  # noqa: BLE001 — 公开行情失败不该中断放贷,也不该砸到订单簿
         log(f"{symbol}: 取成交纪录失败,本轮不改用订单簿 — {exc}")
-        return None
+        return None, {}, []
     if not isinstance(trades, list):
         log(f"{symbol}: 成交纪录格式异常({type(trades).__name__}),本轮不改用订单簿")
-        return None
+        return None, {}, []
     bands = group_rates(trades, periods)
-    if not any(bands.values()):
+    fills = period_fills(trades, periods, now_ms=now_ms, window_ms=hours * 3_600_000)
+    if not any(bands.values()) and not any(fills.values()):
         log(f"{symbol}: 近 {hours:g} 小时无可用成交,本轮不改用订单簿")
-        return None
+        return None, {}, []
+    book_asks: list = []
+    try:
+        raw = client.public(f"book/{symbol}/P0?len=100")
+        _, book_asks = parse_funding_book(raw, MAX_PERIOD_DAYS)
+    except Exception as exc:  # noqa: BLE001 — 没有簿就只用成交清算
+        log(f"{symbol}: 取订单簿失败,只用成交清算价 — {exc}")
+    return bands, fills, book_asks
+
+
+def market_bands(client: Bitfinex, symbol: str, cfg: dict) -> dict[int, list[float]] | None:
+    """兼容旧接口:只回传成交带。"""
+    bands, _, _ = load_pricing_market(client, symbol, cfg)
     return bands
 
 
@@ -176,7 +195,8 @@ def should_consolidate_dust(available: float, min_size: float, has_live: bool,
 # 下单
 # ----------------------------------------------------------------------------
 def submit_offer(client: Bitfinex, symbol: str, amount: float, rate_pct: float, period: int,
-                 dry_run: bool, born_ms: float | None = None, market: int = 0) -> int | None:
+                 dry_run: bool, born_ms: float | None = None, market: int = 0,
+                 start_rate: float | None = None) -> int | None:
     period = clamp_period(period)  # 最后一道防线:绝不送出超过一周的挂单
     rate = rate_pct / 100  # API 用小数日利率
     if dry_run:
@@ -199,6 +219,7 @@ def submit_offer(client: Bitfinex, symbol: str, amount: float, rate_pct: float, 
         OFFER_BORN[new_id] = born_ms if born_ms is not None else time.time() * 1000
         if market:
             OFFER_MARKET[new_id] = market
+        OFFER_START_RATE[new_id] = start_rate if start_rate is not None else rate_pct
     time.sleep(0.5)  # 避开 rate limit
     return new_id
 
@@ -209,7 +230,7 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
     now_ms = time.time() * 1000
     offers = client.auth(f"auth/r/funding/offers/{symbol}")
     live_ids = {int(o[O_ID]) for o in offers}
-    for table in (OFFER_BORN, OFFER_MARKET):  # 已成交/已取消的单不必再记
+    for table in (OFFER_BORN, OFFER_MARKET, OFFER_START_RATE):  # 已成交/已取消的单不必再记
         for oid in [k for k in table if k not in live_ids]:
             table.pop(oid, None)
 
@@ -224,23 +245,32 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
             f"已成交的放贷会依原本天期(最长 {MAX_PERIOD_DAYS} 天)自然到期回流")
         return
 
-    fresh_bands = market_bands(client, symbol, cfg)
+    fresh_bands, fills_by_period, book_asks = load_pricing_market(client, symbol, cfg)
     if fresh_bands is not None:
         remember_bands(symbol, fresh_bands)
     bands, bands_mode = choose_pricing_bands(fresh_bands, _BANDS_CACHE.get(symbol))
     spike = spike_rate(client, symbol, cfg)
+    # 清算价只在成交新鲜时计算;成交失败绝不用订单簿单独砸价。
+    clearing = None
+    if bands_mode == "fresh":
+        fills7 = fills_by_period.get(MAX_PERIOD_DAYS) or []
+        clearing = clearing_rate(fills7, book_asks, cfg, now_ms=now_ms)
+    dest = destination_rate(clearing, cfg)
+    clearing_by_market = {MAX_PERIOD_DAYS: clearing} if clearing is not None else {}
     if bands_mode == "cached":
         log(f"{currency}: 成交纪录暂时取不到,沿用进程内上一份成交带定价;"
             f"本轮不重挂既有挂单,等成交 API 恢复再开")
     elif bands_mode == "none":
         log(f"{currency}: 成交纪录取不到且尚无成交带缓存,"
             f"本轮跳过重挂与依行情挂新单(不退回订单簿)")
-    if verbose and any(bands.values()):
+    if verbose and (any(bands.values()) or clearing is not None):
         src = "即时" if bands_mode == "fresh" else "缓存"
         desc = ", ".join(
             f"{p}天 {percentile(r, 40):.4f}~{percentile(r, 90):.4f}%/日({len(r)}笔)"
             for p, r in sorted(bands.items()) if r)
-        log(f"{currency}: 成交带({src}) {desc};尖峰锁仓门槛 {spike:.4f}%/日")
+        extra = (f"清算 {clearing:.4f}%/日" if clearing is not None else "清算暂无")
+        log(f"{currency}: 成交带({src}) {desc};{extra},挂单目标 {dest:.4f}%/日"
+            f"(下限 {float(cfg.get('min_daily_rate_pct', 0)):.4f}%/日);尖峰锁仓门槛 {spike:.4f}%/日")
 
     # 1. 既有挂单:依年龄递减目标价,偏高就撤单重挂(新单继承年龄);
     #    长天期闲置超过 switch_to_short_after_minutes 则改挂短天期回收。
@@ -250,8 +280,14 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
     repriced: set[int] = set()
     for offer in (offers if bands_mode == "fresh" else []):
         oid = int(offer[O_ID])
-        born = OFFER_BORN.setdefault(oid, float(offer[O_MTS_CREATED]))
+        rate_now = float(offer[O_RATE]) * 100
         market = OFFER_MARKET.get(oid, MAX_PERIOD_DAYS if int(offer[O_PERIOD]) >= MAX_PERIOD_DAYS else MIN_PERIOD_DAYS)
+        # 第一次见到的单:以当前利率为起点、从现在开始衰减,避免一轮砍到底
+        if oid not in OFFER_START_RATE:
+            OFFER_START_RATE[oid] = rate_now
+            OFFER_BORN[oid] = now_ms
+        born = OFFER_BORN.setdefault(oid, now_ms)
+        start_rate = OFFER_START_RATE[oid]
         age_min = (now_ms - born) / 60_000
         switch = should_switch_to_short(age_min, market, bands, cfg)
         restore_to = restore_long_market(market, bands, cfg)
@@ -262,15 +298,19 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
             market = short
         elif restore_to is not None:
             market = restore_to
-        rates = bands.get(market) or bands.get(MIN_PERIOD_DAYS) or []
-        if not rates:
-            continue
-        target = target_rate(rates, cfg, age_min)
-        rate_now = float(offer[O_RATE]) * 100
+        # 7 天期清算价;没有清算时仍按用户下限挂,绝不因成交失败改用订单簿最优价
+        market_clearing = clearing if market >= MAX_PERIOD_DAYS else clearing
+        target = offer_target(start_rate, age_min, market_clearing, cfg)
         if not switch and restore_to is None and rate_now <= target * (1 + tol):
             continue
         amount = abs(float(offer[O_AMOUNT]))
         period = pick_period(target, market, spike, cfg)
+        dest_now = destination_rate(market_clearing, cfg)
+        # 向上立刻重置起点;向下继承原起点与出生时间,继续线性衰减
+        if dest_now >= start_rate:
+            new_born, new_start = now_ms, dest_now
+        else:
+            new_born, new_start = born, start_rate
         if amount < float(cfg.get("min_offer_size", 150)):  # 部分成交剩的零头,收回并入新资金
             log(f"{currency}: 收回 #{oid} — 剩 {amount:.2f} 不足最小额,并入可用资金重挂")
         elif switch:
@@ -288,9 +328,11 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
             client.auth("auth/w/funding/offer/cancel", {"id": oid})
             time.sleep(1)  # 等取消后的资金回到可用余额
             if amount >= float(cfg.get("min_offer_size", 150)):
-                submit_offer(client, symbol, amount, target, period, dry_run, born_ms=born, market=market)
+                submit_offer(client, symbol, amount, target, period, dry_run,
+                             born_ms=new_born, market=market, start_rate=new_start)
         OFFER_BORN.pop(oid, None)
         OFFER_MARKET.pop(oid, None)
+        OFFER_START_RATE.pop(oid, None)
         repriced.add(oid)
 
     # 2. 可用资金;零头不足最小额时,偶尔撤回最新一笔挂单并入。
@@ -300,6 +342,7 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
     live = [o for o in offers if int(o[O_ID]) not in repriced]
     inherit_born: float | None = None
     inherit_market = 0
+    inherit_start: float | None = None
     dust_interval = dust_interval_seconds(cfg)
     now = time.time()
     dust_enabled = bool(cfg.get("consolidate_dust", True))
@@ -318,6 +361,7 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
             yid,
             MAX_PERIOD_DAYS if int(youngest[O_PERIOD]) >= MAX_PERIOD_DAYS else MIN_PERIOD_DAYS,
         )
+        inherit_start = OFFER_START_RATE.get(yid)
         log(f"{currency}: 零头 {available:.2f} 不足最小额,撤回挂单 #{yid}"
             f"({abs(float(youngest[O_AMOUNT])):.2f})并入后一起重挂"
             f"(保留原挂单年龄 {(now * 1000 - inherit_born) / 60_000:.0f} 分钟)")
@@ -329,6 +373,7 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
             available += abs(float(youngest[O_AMOUNT]))
         OFFER_BORN.pop(yid, None)
         OFFER_MARKET.pop(yid, None)
+        OFFER_START_RATE.pop(yid, None)
         LAST_DUST_AT[currency] = now
     elif dust_candidate:
         wait_m = max(0.0, (dust_interval - (now - LAST_DUST_AT.get(currency, 0.0))) / 60.0)
@@ -352,15 +397,20 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
 
     # 3. 新资金:每笔在各市场中挑目标价最高者。
     #    刚做完零头并单时,第一笔继承被撤单的出生时间与定价市场,递减定价才不会重来。
-    plan = plan_new_offers(available, bands, spike, cfg)
+    # 若本轮没有算到清算价(成交失败),新单仍按用户下限挂,不用订单簿最优价。
+    plan_clearing = clearing_by_market or {MAX_PERIOD_DAYS: None}
+    plan = plan_new_offers(available, bands or {MAX_PERIOD_DAYS: [dest]}, spike, cfg,
+                           clearing_by_market=plan_clearing)
     log(f"{currency}: 可挂出资金 {available:.2f},拆成 {len(plan)} 笔")
     for i, (amount, rate_pct, period, market) in enumerate(plan):
         born = inherit_born if i == 0 and inherit_born is not None else None
         mkt = inherit_market if born is not None and inherit_market else market
+        start = inherit_start if i == 0 and inherit_start is not None else rate_pct
         log(f"{currency}: 挂单 {amount:.2f} @ {rate_pct:.4f}%/日 (APR {rate_pct * 365:.1f}%),"
             f"{period} 天(依 {mkt} 天期市场定价)"
             + ("(继承并单前年龄)" if born is not None else ""))
-        submit_offer(client, symbol, amount, rate_pct, period, dry_run, born_ms=born, market=mkt)
+        submit_offer(client, symbol, amount, rate_pct, period, dry_run,
+                     born_ms=born, market=mkt, start_rate=start)
 
 
 # ----------------------------------------------------------------------------

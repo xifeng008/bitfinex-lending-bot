@@ -220,3 +220,120 @@ def test_should_consolidate_dust_rate_limit_and_age_gate():
     assert should_consolidate_dust(0.01, 150, True, False, now - 45 * 60, now, 45 * 60) is False
     # interval<=0 保持旧的「每轮都并」行为
     assert should_consolidate_dust(0.01, 150, True, True, now - 1, now, 0) is True
+
+
+# ---- 清算价算法(有量成交 + 订单簿,0.03 下限,衰减不砍到底) ----
+from lending.pricing import (
+    clearing_rate,
+    destination_rate,
+    meaningful_fill_high,
+    offer_target,
+    parse_funding_book,
+    period_fills,
+    solid_borrow_rate,
+)
+
+CLR = dict(CFG,
+    min_daily_rate_pct=0.03, start_percentile=90, floor_percentile=40,
+    decay_minutes=90, switch_to_short_after_minutes=0, fast_fill_share=0,
+    band_hours=1,
+)
+
+
+def _fills(pairs, now=1_000_000_000):
+    """pairs: (rate_pct, amount, age_minutes_ago)"""
+    out = []
+    for rate, amount, ago in pairs:
+        out.append((rate, amount, now - ago * 60_000))
+    return out, now
+
+
+def test_weak_tape_cannot_go_below_user_floor():
+    fills, now = _fills([(0.0197, 3000, 3), (0.0200, 5000, 2), (0.0201, 2000, 1)])
+    clearing = clearing_rate(fills, [], CLR, now_ms=now)
+    assert clearing is not None and 0.0195 <= clearing <= 0.0202
+    assert destination_rate(clearing, CLR) == 0.03
+    assert offer_target(0.03, 0, clearing, CLR) == 0.03
+    assert offer_target(0.03, 90, clearing, CLR) == 0.03
+    plan = plan_new_offers(623, {2: [0.02], 7: [0.02]}, 0.05, CLR, clearing_by_market={7: clearing})
+    assert plan and all(market == 7 and period == 7 and rate == 0.03 for _, rate, period, market in plan)
+
+
+def test_strong_tape_above_floor_is_followed():
+    fills, now = _fills([(0.0360, 2000, 8), (0.0370, 4000, 4), (0.0376, 3000, 1)])
+    clearing = clearing_rate(fills, [], CLR, now_ms=now)
+    assert clearing is not None and clearing >= 0.0370
+    dest = destination_rate(clearing, CLR)
+    assert dest >= 0.0370 and dest != 0.03
+    # 新单跟市;由低位立刻上调
+    assert offer_target(0.03, 10, clearing, CLR) == dest
+    plan = plan_new_offers(623, {7: [0.036, 0.037, 0.0376]}, 0.05, CLR, clearing_by_market={7: clearing})
+    assert all(rate == dest and market == 7 for _, rate, _, market in plan)
+
+
+def test_stale_high_tail_ignored_after_break():
+    # 50 分钟前还有 0.0379,近 20 分钟只在 0.020 成交 — 高尾不能再用
+    fills, now = _fills([
+        (0.0379, 8000, 50),
+        (0.0379, 2000, 45),
+        (0.0198, 4000, 12),
+        (0.0200, 6000, 5),
+        (0.0201, 3000, 2),
+    ])
+    high = meaningful_fill_high(fills, CLR, now_ms=now)
+    assert high is not None and high <= 0.0202
+    assert high < 0.03
+    clearing = clearing_rate(fills, [], CLR, now_ms=now)
+    assert clearing <= 0.0202
+    assert destination_rate(clearing, CLR) == 0.03
+
+
+def test_offers_decay_rather_than_instant_dump():
+    clearing = 0.020
+    # 刚挂在 0.037 时不能一轮砍到 0.03
+    assert abs(offer_target(0.037, 0, clearing, CLR) - 0.037) < 1e-9
+    mid = offer_target(0.037, 45, clearing, CLR)
+    assert abs(mid - (0.037 - (0.037 - 0.03) * 0.5)) < 1e-9
+    assert 0.033 < mid < 0.034
+    assert abs(offer_target(0.037, 90, clearing, CLR) - 0.03) < 1e-9
+    assert abs(offer_target(0.037, 180, clearing, CLR) - 0.03) < 1e-9
+    # 全过程不低于下限
+    for age in (0, 1, 15, 45, 89, 90, 200):
+        assert offer_target(0.037, age, clearing, CLR) >= 0.03 - 1e-12
+
+
+def test_cheap_outlier_prints_do_not_set_clearing():
+    # 大量成交在 0.020,夹杂吃掉廉价残留的 0.013/0.0146
+    fills, now = _fills([
+        (0.0130, 200, 8),
+        (0.0146, 350, 6),
+        (0.0198, 4000, 5),
+        (0.0200, 8000, 3),
+        (0.0201, 2500, 1),
+    ])
+    high = meaningful_fill_high(fills, CLR, now_ms=now)
+    assert high is not None and high >= 0.0198
+    assert high < 0.013 + 0.005 or high >= 0.0197  # not the leftovers
+    assert high >= 0.0197
+    # 订单簿上廉价、但量很大的 7 天借款档也不能把清算价拉下去
+    book_asks = [(0.01011, 144217.0), (0.012, 500.0)]
+    clearing = clearing_rate(fills, book_asks, CLR, now_ms=now)
+    assert clearing is not None and clearing >= 0.0197
+    assert solid_borrow_rate(book_asks, fills, CLR) is None
+
+
+def test_plan_new_offers_stays_on_7d_when_switch_off():
+    plan = plan_new_offers(2000, {2: [0.02, 0.021], 7: []}, 0.05, CLR,
+                           clearing_by_market={7: 0.020})
+    assert plan and all(market == 7 and period == 7 and rate == 0.03 for _, rate, period, market in plan)
+
+
+def test_parse_funding_book_splits_bid_ask():
+    raw = [
+        [0.000301, 7, 5, 16000],      # 放贷挂单 0.0301
+        [0.000200, 7, 1, -5000],     # 借款 0.0200
+        [0.000200, 2, 1, -8000],     # 2 天,应忽略
+    ]
+    bids, asks = parse_funding_book(raw, 7)
+    assert bids == [(0.0301, 16000)]
+    assert asks[0][0] == 0.02 and asks[0][1] == 5000
