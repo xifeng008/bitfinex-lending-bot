@@ -10,6 +10,7 @@ from lending.pricing import (
     plan_new_offers,
     remember_bands,
     short_market,
+    restore_long_market,
     should_switch_to_short,
     split_amount,
     target_rate,
@@ -149,6 +150,9 @@ def test_should_switch_to_short_after_idle():
     assert should_switch_to_short(100, 2, bands, CFG) is False          # 已在短天期
     assert should_switch_to_short(100, 7, {2: [], 7: bands[7]}, CFG) is False  # 短天期无成交
     assert should_switch_to_short(100, 7, bands, dict(CFG, switch_to_short_after_minutes=0)) is False
+    assert restore_long_market(2, bands, dict(CFG, switch_to_short_after_minutes=0)) == 7
+    assert restore_long_market(7, bands, dict(CFG, switch_to_short_after_minutes=0)) is None
+    assert restore_long_market(2, bands, CFG) is None  # switch 仍开启时不拉回
     assert short_market(bands) == 2
     assert short_market({2: [], 7: bands[7]}) == 7
     assert short_market({2: [], 7: []}) is None

@@ -59,6 +59,7 @@ from lending.pricing import (
     plan_new_offers,
     remember_bands,
     short_market,
+    restore_long_market,
     should_switch_to_short,
     split_amount,
     target_rate,
@@ -253,17 +254,20 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
         market = OFFER_MARKET.get(oid, MAX_PERIOD_DAYS if int(offer[O_PERIOD]) >= MAX_PERIOD_DAYS else MIN_PERIOD_DAYS)
         age_min = (now_ms - born) / 60_000
         switch = should_switch_to_short(age_min, market, bands, cfg)
+        restore_to = restore_long_market(market, bands, cfg)
         if switch:
             short = short_market(bands)
             if short is None:
                 continue
             market = short
+        elif restore_to is not None:
+            market = restore_to
         rates = bands.get(market) or bands.get(MIN_PERIOD_DAYS) or []
         if not rates:
             continue
         target = target_rate(rates, cfg, age_min)
         rate_now = float(offer[O_RATE]) * 100
-        if not switch and rate_now <= target * (1 + tol):
+        if not switch and restore_to is None and rate_now <= target * (1 + tol):
             continue
         amount = abs(float(offer[O_AMOUNT]))
         period = pick_period(target, market, spike, cfg)
@@ -273,6 +277,10 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
             log(f"{currency}: 改挂短天期 #{oid} — {amount:.2f} 已挂 {age_min:.0f} 分钟,"
                 f"{rate_now:.4f} → {target:.4f}%/日 (APR {target * 365:.1f}%),{period} 天"
                 f"(依 {market} 天期市场)")
+        elif restore_to is not None:
+            log(f"{currency}: 改挂回长天期 #{oid} — {amount:.2f} 已挂 {age_min:.0f} 分钟,"
+                f"{rate_now:.4f} → {target:.4f}%/日 (APR {target * 365:.1f}%),{period} 天"
+                f"(依 {market} 天期市场;已关闭短天期切换)")
         else:
             log(f"{currency}: 重挂 #{oid} — {amount:.2f} 已挂 {age_min:.0f} 分钟,"
                 f"{rate_now:.4f} → {target:.4f}%/日 (APR {target * 365:.1f}%),{period} 天")

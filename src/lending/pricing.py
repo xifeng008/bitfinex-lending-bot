@@ -120,6 +120,19 @@ def should_switch_to_short(age_minutes: float, market: int, bands: dict[int, lis
     return True
 
 
+def restore_long_market(market: int, bands: dict[int, list[float]], cfg: dict) -> int | None:
+    """switch_to_short 关闭时,把仍停在短天期的未成交单拉回有成交的最长天期市场。
+
+    返回目标市场天期;不需要拉回时返回 None。这样不会继续用 2 天期便宜带定价。
+    """
+    if float(cfg.get("switch_to_short_after_minutes", 45)) > 0:
+        return None
+    longer = [m for m, rates in bands.items() if rates and m > market]
+    if not longer:
+        return None
+    return max(longer)
+
+
 def plan_new_offers(available: float, bands: dict[int, list[float]], spike_rate_pct: float,
                     cfg: dict) -> list[tuple[float, float, int, int]]:
     """新资金的挂单计划:[(金额, 日利率%, 天期, 定价市场), ...]。
