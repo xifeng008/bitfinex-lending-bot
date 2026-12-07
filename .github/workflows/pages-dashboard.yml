@@ -4,11 +4,14 @@ name: Pages Dashboard
 # 这个工作流单独拉账户、写 dashboard/、部署 Pages,可与 lending-bot 并行。
 # 长跑在借贷账面变化时会 workflow_dispatch 本工作流(并传入最新执行纪录);
 # 日程是兜底。concurrency 会取消进行中的刷新,故长跑侧若已有排队/进行中的
-# 刷新就不会再派发,避免连环取消。不要在这里启动放贷作业。
+# 刷新就不会再派发,避免连环取消;但排队/进行中过久的卡住 run 会被忽略(并尝试取消),不再永久挡住。
+# 不要在这里启动放贷作业。
 on:
   schedule:
-    # GitHub cron 常有延迟;约每 2 分钟兜底一次,及时刷新仍靠长跑派发
-    - cron: "*/2 * * * *"
+    # GitHub 排程最短间隔是 5 分钟,*/2 这类更短的表达式不会被排程(本工作流
+    # 281 次执行里 0 次来自 schedule,原 */2 从未触发)。改成 */5 作为兜底;
+    # 及时刷新仍靠长跑派发。GitHub cron 本身也可能延迟数分钟。
+    - cron: "*/5 * * * *"
   workflow_dispatch:
     inputs:
       reason:

@@ -197,3 +197,78 @@ def test_trigger_pages_dashboard_skips_when_busy_and_never_starts_lend_job(monke
     assert trigger_pages_dashboard(reason="fallback", runner=runner, now=130,
                                    open_run_check=lambda: False) is False
     assert len(seen) == 1
+
+
+def _iso(ts: float) -> str:
+    from datetime import UTC, datetime
+    return datetime.fromtimestamp(ts, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _listing_runner(open_runs, calls, cancel_ok=False):
+    """模拟 gh:按 --status 返回未结束的 pages run;记录取消与派发。"""
+    def runner(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[:3] == ["gh", "run", "list"]:
+            status = cmd[cmd.index("--status") + 1]
+            rows = [r for r in open_runs if r["status"] == status]
+            return FakeProc(0, json.dumps(rows))
+        if cmd[:3] == ["gh", "run", "cancel"] or (cmd[:2] == ["gh", "api"] and "force-cancel" in cmd[-1]):
+            return FakeProc(0 if cancel_ok else 1, "", "Cannot cancel")
+        return FakeProc(0, "")
+    return runner
+
+
+def _dispatched(calls):
+    return [c for c in calls if c[:3] == ["gh", "workflow", "run"]]
+
+
+def _setup_env(monkeypatch):
+    reset_dispatch_state()
+    monkeypatch.setenv("TRIGGER_PAGES_ON_CHANGE", "1")
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "xifeng008/bitfinex-lending-bot")
+
+
+def test_zombie_queued_pages_run_does_not_block_dispatch(monkeypatch):
+    """永远 queued、取消不掉的僵尸 run 不应让看板停更数小时。"""
+    _setup_env(monkeypatch)
+    now = 1_000_000.0
+    zombie = {"databaseId": 47899824618, "status": "queued", "createdAt": _iso(now - 3 * 3600)}
+    calls = []
+    runner = _listing_runner([zombie], calls, cancel_ok=False)
+    assert trigger_pages_dashboard(reason="fallback", runner=runner, now=now) is True
+    assert len(_dispatched(calls)) == 1
+    assert _dispatched(calls)[0][3] == "pages-dashboard.yml"
+    assert any(c[:3] == ["gh", "run", "cancel"] for c in calls)
+    assert not any("lending-bot.yml" in c for c in calls)
+
+
+def test_fresh_queued_pages_run_still_blocks_dispatch(monkeypatch):
+    _setup_env(monkeypatch)
+    now = 1_000_000.0
+    fresh = {"databaseId": 1, "status": "queued", "createdAt": _iso(now - 60)}
+    calls = []
+    runner = _listing_runner([fresh], calls)
+    assert trigger_pages_dashboard(reason="fallback", runner=runner, now=now) is False
+    assert _dispatched(calls) == []
+    assert not any(c[:3] == ["gh", "run", "cancel"] for c in calls)
+
+
+def test_long_in_progress_pages_run_is_cancelled_and_redispatched(monkeypatch):
+    _setup_env(monkeypatch)
+    now = 1_000_000.0
+    hung = {"databaseId": 2, "status": "in_progress", "createdAt": _iso(now - 20 * 60)}
+    calls = []
+    runner = _listing_runner([hung], calls, cancel_ok=True)
+    assert trigger_pages_dashboard(reason="fallback", runner=runner, now=now) is True
+    assert len(_dispatched(calls)) == 1
+
+
+def test_recent_in_progress_pages_run_blocks_dispatch(monkeypatch):
+    _setup_env(monkeypatch)
+    now = 1_000_000.0
+    running = {"databaseId": 3, "status": "in_progress", "createdAt": _iso(now - 10 * 60)}
+    calls = []
+    runner = _listing_runner([running], calls)
+    assert trigger_pages_dashboard(reason="book-change", runner=runner, now=now) is False
+    assert _dispatched(calls) == []

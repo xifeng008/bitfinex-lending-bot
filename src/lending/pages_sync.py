@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 
 from lending.bfx import (
@@ -115,19 +116,118 @@ def _default_runner(*args, **kwargs) -> subprocess.CompletedProcess:
     return subprocess.run(*args, **kwargs)
 
 
-def workflow_has_open_run(repo: str, runner: Runner | None = None) -> bool:
+OPEN_STATUSES = ("queued", "in_progress", "waiting", "pending", "requested")
+# 排队超过这么久仍没有开始 → 视为僵尸(GitHub 偶发 startup_failure 后留下永远 queued 的 run)
+STALE_QUEUED_SEC = 8 * 60.0
+# 进行中超过这么久 → 视为卡死(正常一次刷新约 1 分钟)
+STALE_RUNNING_SEC = 15 * 60.0
+
+
+def _parse_gh_time(value: str | None) -> float | None:
+    if not value:
+        return None
+    text = str(value).strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        return None
+
+
+def list_open_pages_runs(repo: str, runner: Runner | None = None) -> tuple[list[dict], bool]:
+    """列出 pages-dashboard 尚未结束的 run。
+
+    返回 (runs, listed_ok)。listed_ok=False 表示查询全部失败,调用方不应据此判断忙闲。
+    """
     run = runner or _default_runner
-    for status in ("in_progress", "queued"):
+    found: dict[int, dict] = {}
+    listed_ok = False
+    for status in OPEN_STATUSES:
         proc = run(
             ["gh", "run", "list", "--repo", repo, "--workflow", PAGES_WORKFLOW,
-             "--status", status, "--limit", "1", "--json", "databaseId"],
+             "--status", status, "--limit", "20",
+             "--json", "databaseId,status,createdAt"],
         )
         if proc.returncode != 0:
             continue
-        text = (proc.stdout or "").strip()
-        if text and text != "[]":
-            return True
-    return False
+        listed_ok = True
+        text = (proc.stdout or "").strip() or "[]"
+        try:
+            rows = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        for row in rows or []:
+            try:
+                rid = int(row.get("databaseId"))
+            except (TypeError, ValueError):
+                continue
+            found[rid] = {
+                "id": rid,
+                "status": str(row.get("status") or status),
+                "created_ts": _parse_gh_time(row.get("createdAt")),
+            }
+    return list(found.values()), listed_ok
+
+
+def is_stale_pages_run(item: dict, now: float) -> bool:
+    created = item.get("created_ts")
+    if created is None:
+        return False
+    age = now - float(created)
+    if item.get("status") == "in_progress":
+        return age > STALE_RUNNING_SEC
+    return age > STALE_QUEUED_SEC
+
+
+def cancel_pages_run(repo: str, run_id: int, runner: Runner | None = None) -> bool:
+    run = runner or _default_runner
+    proc = run(["gh", "run", "cancel", str(run_id), "--repo", repo])
+    if proc.returncode == 0:
+        return True
+    forced = run([
+        "gh", "api", "-X", "POST",
+        f"repos/{repo}/actions/runs/{run_id}/force-cancel",
+    ])
+    return forced.returncode == 0
+
+
+def pages_refresh_blocked(
+    repo: str,
+    runner: Runner | None = None,
+    now: float | None = None,
+) -> bool:
+    """是否应跳过本次派发。
+
+    健康的排队/进行中刷新会挡住重复派发(pages-dashboard 的 concurrency 会取消
+    进行中的刷新)。排队过久、没有 job 的僵尸 run,或卡死的进行中 run,会被尝试
+    取消;即使 GitHub 拒绝取消,也不再把它当成忙,本轮照样派发新的刷新。
+    """
+    run_cmd = runner or _default_runner
+    ts = time.time() if now is None else now
+    runs, listed_ok = list_open_pages_runs(repo, run_cmd)
+    if not listed_ok:
+        return False
+    healthy = False
+    for item in runs:
+        if is_stale_pages_run(item, ts):
+            cancelled = cancel_pages_run(repo, int(item["id"]), run_cmd)
+            age_min = (ts - float(item["created_ts"])) / 60.0
+            if cancelled:
+                log(f"已取消卡住的公开看板刷新 #{item['id']}({item['status']}, {age_min:.0f} 分钟)")
+            else:
+                log(
+                    f"卡住的公开看板刷新 #{item['id']}({item['status']}, {age_min:.0f} 分钟)"
+                    "取消失败,忽略它并重新派发"
+                )
+            continue
+        healthy = True
+    return healthy
+
+
+def workflow_has_open_run(repo: str, runner: Runner | None = None) -> bool:
+    """兼容旧名:健康的未结束刷新才算忙。"""
+    return pages_refresh_blocked(repo, runner)
 
 
 def should_dispatch(*, now: float, last_ts: float, min_gap: float,
@@ -154,7 +254,8 @@ def trigger_pages_dashboard(
     """请求 pages-dashboard 工作流。成功派发返回 True。
 
     需要环境变数 TRIGGER_PAGES_ON_CHANGE=1、GITHUB_TOKEN、GITHUB_REPOSITORY。
-    不会触发 lending-bot。若已有 Pages 刷新在排队或进行中,则跳过以免互相取消。
+    不会触发 lending-bot。若已有健康的 Pages 刷新在排队或进行中,则跳过以免互相取消。
+    排队过久的僵尸 run(或卡死的进行中 run)会被尝试取消,且不再挡住新的派发。
     """
     global _LAST_DISPATCH_TS
     enabled = os.environ.get("TRIGGER_PAGES_ON_CHANGE", "").strip().lower() in ("1", "true", "yes")
@@ -172,7 +273,10 @@ def trigger_pages_dashboard(
         return False
 
     run_cmd = runner or _default_runner
-    busy = open_run_check() if open_run_check is not None else workflow_has_open_run(repo, run_cmd)
+    busy = (
+        open_run_check() if open_run_check is not None
+        else pages_refresh_blocked(repo, run_cmd, now=ts)
+    )
     if busy:
         log("公开看板刷新已在进行或排队,本轮不重复派发")
         return False
