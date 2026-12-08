@@ -82,6 +82,11 @@ OFFER_BORN: dict[int, float] = {}
 OFFER_MARKET: dict[int, int] = {}
 # 挂单开始衰减时的利率。撤单重挂要继承,向下才不会一轮砍到底。
 OFFER_START_RATE: dict[int, float] = {}
+# 资金「开始挂着等人借」的时间(epoch ms),用于 24 小时下限例外(floor_hold_minutes)。
+# 与 OFFER_BORN 不同:同一进程内撤单重挂、零头并单都不重置它,只有利率向上重挂时才重来。
+# 进程重启(长跑作业约 5.7 小时换一次)后内存表丢失,退回交易所记录的挂单建立时间
+# O_MTS_CREATED;若重启前重挂过,这个时间偏晚,计时只会偏保守(更晚才放宽下限)。
+OFFER_IDLE_SINCE: dict[int, float] = {}
 # 每个币别上次「零头并单」的时间戳(epoch 秒)。每分钟为 0.01 撤单重挂会丢掉簿上排队位置,
 # 还会清掉 OFFER_BORN 让新单从 start_percentile 重来。
 LAST_DUST_AT: dict[str, float] = {}
@@ -206,9 +211,26 @@ def should_consolidate_dust(available: float, min_size: float, has_live: bool,
 # ----------------------------------------------------------------------------
 # 下单
 # ----------------------------------------------------------------------------
+
+def idle_since_ms(offer: list, oid: int, now_ms: float) -> float:
+    """这笔挂单背后的资金从什么时候开始挂着等人借(epoch ms)。
+
+    取内存里继承的 OFFER_IDLE_SINCE 与交易所挂单建立时间 O_MTS_CREATED 中较早者。
+    """
+    cands = []
+    for v in (offer[O_MTS_CREATED], OFFER_IDLE_SINCE.get(oid)):
+        try:
+            fv = float(v) if v is not None else 0.0
+        except (TypeError, ValueError):
+            fv = 0.0
+        if fv > 0:
+            cands.append(fv)
+    return min(min(cands), now_ms) if cands else now_ms
+
+
 def submit_offer(client: Bitfinex, symbol: str, amount: float, rate_pct: float, period: int,
                  dry_run: bool, born_ms: float | None = None, market: int = 0,
-                 start_rate: float | None = None) -> int | None:
+                 start_rate: float | None = None, idle_ms: float | None = None) -> int | None:
     period = clamp_period(period)  # 最后一道防线:绝不送出超过一周的挂单
     rate = rate_pct / 100  # API 用小数日利率
     if dry_run:
@@ -232,6 +254,7 @@ def submit_offer(client: Bitfinex, symbol: str, amount: float, rate_pct: float, 
         if market:
             OFFER_MARKET[new_id] = market
         OFFER_START_RATE[new_id] = start_rate if start_rate is not None else rate_pct
+        OFFER_IDLE_SINCE[new_id] = idle_ms if idle_ms is not None else time.time() * 1000
     time.sleep(0.5)  # 避开 rate limit
     return new_id
 
@@ -309,7 +332,7 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
     now_ms = time.time() * 1000
     offers = client.auth(f"auth/r/funding/offers/{symbol}")
     live_ids = {int(o[O_ID]) for o in offers}
-    for table in (OFFER_BORN, OFFER_MARKET, OFFER_START_RATE):  # 已成交/已取消的单不必再记
+    for table in (OFFER_BORN, OFFER_MARKET, OFFER_START_RATE, OFFER_IDLE_SINCE):  # 已成交/已取消的单不必再记
         for oid in [k for k in table if k not in live_ids]:
             table.pop(oid, None)
 
@@ -377,6 +400,8 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
         born = OFFER_BORN.setdefault(oid, now_ms)
         start_rate = OFFER_START_RATE[oid]
         age_min = (now_ms - born) / 60_000
+        idle_since = idle_since_ms(offer, oid, now_ms)
+        idle_min = max(0.0, (now_ms - idle_since) / 60_000)
         switch = should_switch_to_short(age_min, market, bands, cfg)
         restore_to = restore_long_market(market, bands, cfg)
         if switch:
@@ -388,17 +413,19 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
             market = restore_to
         # 7 天期清算价;没有清算时仍按用户下限挂,绝不因成交失败改用订单簿最优价
         market_clearing = clearing if market >= MAX_PERIOD_DAYS else clearing
-        target = offer_target(start_rate, age_min, market_clearing, cfg, best_bid=live_bid)
+        target = offer_target(start_rate, age_min, market_clearing, cfg, best_bid=live_bid,
+                              idle_minutes=idle_min)
         if not switch and restore_to is None and rate_now <= target * (1 + tol):
             continue
         amount = abs(float(offer[O_AMOUNT]))
         period = pick_period(target, market, spike, cfg)
-        dest_now = destination_rate(market_clearing, cfg)
-        # 向上立刻重置起点;向下继承原起点与出生时间,继续线性衰减
-        if dest_now >= start_rate:
-            new_born, new_start = now_ms, dest_now
+        dest_now = destination_rate(market_clearing, cfg, idle_min)
+        # 利率真的向上调时才重置起点与「等人借」计时;向下或不变时继承,继续线性衰减,
+        # 24 小时下限例外的计时也不会因为撤单重挂被清零。
+        if dest_now > start_rate + 1e-12 or target > rate_now * (1 + tol):
+            new_born, new_start, new_idle = now_ms, max(dest_now, target), now_ms
         else:
-            new_born, new_start = born, start_rate
+            new_born, new_start, new_idle = born, start_rate, idle_since
         if amount < float(cfg.get("min_offer_size", 150)):  # 部分成交剩的零头,收回并入新资金
             log(f"{currency}: 收回 #{oid} — 剩 {amount:.2f} 不足最小额,并入可用资金重挂")
         elif switch:
@@ -417,10 +444,12 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
             time.sleep(1)  # 等取消后的资金回到可用余额
             if amount >= float(cfg.get("min_offer_size", 150)):
                 submit_offer(client, symbol, amount, target, period, dry_run,
-                             born_ms=new_born, market=market, start_rate=new_start)
+                             born_ms=new_born, market=market, start_rate=new_start,
+                             idle_ms=new_idle)
         OFFER_BORN.pop(oid, None)
         OFFER_MARKET.pop(oid, None)
         OFFER_START_RATE.pop(oid, None)
+        OFFER_IDLE_SINCE.pop(oid, None)
         repriced.add(oid)
 
     # 2. 可用资金;零头不足最小额时,偶尔撤回最新一笔挂单并入。
@@ -431,6 +460,7 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
     inherit_born: float | None = None
     inherit_market = 0
     inherit_start: float | None = None
+    inherit_idle: float | None = None
     dust_interval = dust_interval_seconds(cfg)
     now = time.time()
     dust_enabled = bool(cfg.get("consolidate_dust", True))
@@ -450,6 +480,7 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
             MAX_PERIOD_DAYS if int(youngest[O_PERIOD]) >= MAX_PERIOD_DAYS else MIN_PERIOD_DAYS,
         )
         inherit_start = OFFER_START_RATE.get(yid)
+        inherit_idle = idle_since_ms(youngest, yid, now * 1000)
         log(f"{currency}: 零头 {available:.2f} 不足最小额,撤回挂单 #{yid}"
             f"({abs(float(youngest[O_AMOUNT])):.2f})并入后一起重挂"
             f"(保留原挂单年龄 {(now * 1000 - inherit_born) / 60_000:.0f} 分钟)")
@@ -462,6 +493,7 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
         OFFER_BORN.pop(yid, None)
         OFFER_MARKET.pop(yid, None)
         OFFER_START_RATE.pop(yid, None)
+        OFFER_IDLE_SINCE.pop(yid, None)
         LAST_DUST_AT[currency] = now
     elif dust_candidate:
         wait_m = max(0.0, (dust_interval - (now - LAST_DUST_AT.get(currency, 0.0))) / 60.0)
@@ -494,11 +526,12 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
         born = inherit_born if i == 0 and inherit_born is not None else None
         mkt = inherit_market if born is not None and inherit_market else market
         start = inherit_start if i == 0 and inherit_start is not None else rate_pct
+        idle = inherit_idle if i == 0 and inherit_idle is not None else None
         log(f"{currency}: 挂单 {amount:.2f} @ {rate_pct:.4f}%/日 (APR {rate_pct * 365:.1f}%),"
             f"{period} 天(依 {mkt} 天期市场定价)"
             + ("(继承并单前年龄)" if born is not None else ""))
         submit_offer(client, symbol, amount, rate_pct, period, dry_run,
-                     born_ms=born, market=mkt, start_rate=start)
+                     born_ms=born, market=mkt, start_rate=start, idle_ms=idle)
 
 
 # ----------------------------------------------------------------------------

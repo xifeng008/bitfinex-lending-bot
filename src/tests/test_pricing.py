@@ -492,3 +492,42 @@ def test_prompt_reprice_down_to_preferred_from_0367():
     assert abs(offer_target(0.035, 90, 0.020, PREF, best_bid=None) - 0.0322) < 1e-12
     for age in (0, 1, 15, 45, 89, 90, 200):
         assert offer_target(0.035, age, 0.020, PREF) >= 0.0322 - 1e-12
+
+
+# ---- 年化最低 9%(0.0247%/日),挂满 24 小时仍未成交才允许低于下限 ----
+FLOOR9 = dict(CFG, min_daily_rate_pct=0.0247, preferred_daily_rate_pct=0.030,
+              floor_hold_minutes=1440, decay_minutes=90)
+
+
+def test_new_offers_never_below_9pct_floor():
+    plan = plan_new_offers(5000, {7: [0.013, 0.014]}, 0.05, FLOOR9, clearing_by_market={7: 0.0133})
+    assert plan and all(abs(rate - 0.0247) < 1e-12 for _, rate, _, _ in plan)
+    assert abs(destination_rate(0.0133, FLOOR9) - 0.0247) < 1e-12
+
+
+def test_offer_under_24h_cannot_go_below_floor():
+    for idle in (0, 60, 600, 1439):
+        for age in (0, 90, 600):
+            t = offer_target(0.030, age, 0.0133, FLOOR9, best_bid=0.0140, idle_minutes=idle)
+            assert t >= 0.0247 - 1e-12, (idle, age, t)
+
+
+def test_offer_between_floor_and_preferred_follows_tape():
+    assert abs(destination_rate(0.0270, FLOOR9) - 0.0270) < 1e-12
+    assert abs(destination_rate(0.0350, FLOOR9) - 0.030) < 1e-12
+
+
+def test_offer_after_24h_idle_may_follow_tape_below_floor():
+    # 进程重启后衰减计时 age 归零,但 idle 已满 24 小时 → 仍可低于下限跟市
+    t = offer_target(0.0247, 0, 0.0133, FLOOR9, best_bid=None, idle_minutes=1440)
+    assert abs(t - 0.0133) < 1e-12
+    t = offer_target(0.0247, 5, 0.0150, FLOOR9, best_bid=0.0150, idle_minutes=2000)
+    assert abs(t - 0.0150) < 1e-12
+    # 没有清算价时不乱砸,仍挂偏好价
+    assert abs(destination_rate(None, FLOOR9, 2000) - 0.030) < 1e-12
+
+
+def test_floor_hold_disabled_when_zero():
+    cfg = dict(FLOOR9, floor_hold_minutes=0)
+    t = offer_target(0.0247, 5000, 0.0133, cfg, idle_minutes=5000)
+    assert abs(t - 0.0247) < 1e-12
