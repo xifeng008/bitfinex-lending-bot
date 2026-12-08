@@ -414,14 +414,45 @@ def preferred_hang_rate(cfg: dict) -> float | None:
     return value
 
 
-def destination_rate(clearing: float | None, cfg: dict) -> float:
+DEFAULT_FLOOR_HOLD_MINUTES = 1440.0  # 24 小时
+
+
+def floor_hold_minutes(cfg: dict) -> float:
+    """挂单至少要挂满多少分钟才允许低于 min_daily_rate_pct。<=0 表示永不放宽。"""
+    raw = cfg.get("floor_hold_minutes", DEFAULT_FLOOR_HOLD_MINUTES)
+    if raw is None or raw == "":
+        return DEFAULT_FLOOR_HOLD_MINUTES
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_FLOOR_HOLD_MINUTES
+
+
+def floor_relaxed(age_minutes: float, cfg: dict) -> bool:
+    hold = floor_hold_minutes(cfg)
+    return hold > 0 and age_minutes >= hold
+
+
+def effective_floor(cfg: dict, age_minutes: float = 0.0) -> float:
+    """当前生效的利率下限(日利率%)。
+
+    用户规则:年化最低约 9%(min_daily_rate_pct=0.0247%/日),除非挂单满
+    floor_hold_minutes(默认 1440 分钟 = 24 小时)仍无人买入,才允许低于该下限
+    跟随现时 bid/清算价抢成交。新资金(年龄 0)永远受下限约束。
+    """
+    if floor_relaxed(age_minutes, cfg):
+        return 0.0
+    return float(cfg.get("min_daily_rate_pct", 0.0))
+
+
+def destination_rate(clearing: float | None, cfg: dict, age_minutes: float = 0.0) -> float:
     """最终要靠拢的利率:清算价先封在 preferred_daily_rate_pct,再与下限取高。
 
     用户偏好挂价(当前 0.035)是「起始/上限」,不会为了追 7 天期最高 bid
     或 1h 高点而挂得更高;若现时最佳 bid 更低,则跟 bid,以免挂在簿上方。
     从未低于 min_daily_rate_pct。
     """
-    floor = float(cfg.get("min_daily_rate_pct", 0.0))
+    floor = effective_floor(cfg, age_minutes)
     preferred = preferred_hang_rate(cfg)
     if clearing is None:
         return max(floor, preferred) if preferred is not None else floor
@@ -432,13 +463,17 @@ def destination_rate(clearing: float | None, cfg: dict) -> float:
 
 
 def offer_target(start_rate: float, age_minutes: float, clearing: float | None,
-                 cfg: dict, best_bid: float | None = None) -> float:
+                 cfg: dict, best_bid: float | None = None,
+                 idle_minutes: float | None = None) -> float:
     """既有挂单的目标价:向上立刻跟上;高于偏好挂价或现时最佳 bid 则立刻降到目标。
 
     已按偏好价(如 0.035)挂出、市场走弱时,才按 decay_minutes 线性降到下限,
     不会一轮砍到下限以下。
     """
-    dest = destination_rate(clearing, cfg)
+    # 24 小时下限例外看「资金挂着等人借」的时长 idle_minutes(跨重挂保留),
+    # 不看衰减用的 age_minutes(进程重启会归零)。未传时退回 age_minutes。
+    floor_age = age_minutes if idle_minutes is None else max(age_minutes, idle_minutes)
+    dest = destination_rate(clearing, cfg, floor_age)
     if start_rate <= dest:
         return dest
     preferred = preferred_hang_rate(cfg)
@@ -446,6 +481,10 @@ def offer_target(start_rate: float, age_minutes: float, clearing: float | None,
     if preferred is not None and start_rate > preferred + 1e-12:
         return dest
     if best_bid is not None and start_rate > best_bid + 1e-12:
+        return dest
+    # 挂满 floor_hold_minutes 仍没人借:下限已放宽,直接降到 dest(可低于 min_daily_rate_pct),
+    # 不再受衰减计时影响(衰减计时在进程重启后会归零)。
+    if floor_relaxed(floor_age, cfg):
         return dest
     decay = float(cfg.get("decay_minutes", 90))
     if decay <= 0 or age_minutes <= 0:
