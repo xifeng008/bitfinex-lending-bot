@@ -93,6 +93,23 @@ jobs:
         with:
           path: dashboard
 
+      # 长跑约 340 分钟结束。GitHub schedule 经常数小时不触发，下一轮接不上，
+      # 公开看板的刷新也跟着停。这里在本轮结束时排队下一轮 340 分钟长跑。
+      # 用户取消本轮时不续跑。已有排队中的放贷长跑时不重复追加。
+      - name: Queue next lending long run
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          queued=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow lending-bot.yml --status queued --limit 10 --json databaseId --jq 'length')
+          if [ "${queued:-0}" != "0" ]; then
+            echo "已有排队中的放贷长跑 (${queued})，不再追加"
+            exit 0
+          fi
+          gh workflow run lending-bot.yml --repo "$GITHUB_REPOSITORY" --ref master -f loop_minutes=340 -f dry_run=false
+          echo "已排队下一轮 340 分钟放贷长跑"
+
   deploy:
     needs: lend
     if: always() && needs.lend.outputs.has_dashboard == 'true'
