@@ -6,6 +6,10 @@ name: Pages Dashboard
 # 日程是兜底。concurrency 会取消进行中的刷新,故长跑侧若已有排队/进行中的
 # 刷新就不会再派发,避免连环取消;但排队/进行中过久的卡住 run 会被忽略(并尝试取消),不再永久挡住。
 # 不要在这里启动放贷作业。
+#
+# 已知坑:actions/deploy-pages 用 GITHUB_SHA 当 pages_build_version。同一 commit
+# 反复部署时可能「成功」但仍提供旧产物。deploy 成功后会核对公开站 generated_ms;
+# 确认卡住才空提交并再派发(见 src/lending/pages_verify.py),不伪造版本号。
 on:
   schedule:
     # GitHub 排程最短间隔是 5 分钟,*/2 这类更短的表达式不会被排程(本工作流
@@ -15,7 +19,7 @@ on:
   workflow_dispatch:
     inputs:
       reason:
-        description: "刷新原因(book-change / fallback / manual)"
+        description: "刷新原因(book-change / fallback / manual / stale-recovery)"
         required: false
         type: string
         default: manual
@@ -39,6 +43,7 @@ jobs:
     timeout-minutes: 15
     outputs:
       has_dashboard: ${{ steps.upload.outcome == 'success' }}
+      generated_ms: ${{ steps.meta.outputs.generated_ms }}
     steps:
       - uses: actions/checkout@v4
 
@@ -67,6 +72,14 @@ jobs:
         # 沿用线上看板(含 live/ 分钟槽位)里的执行纪录,并可合并传入的一笔
         run: PYTHONPATH=src python -m lending.publish
 
+      - name: Record generated_ms
+        id: meta
+        if: steps.publish.outcome == 'success'
+        run: |
+          ms=$(python3 -c "import json; print(json.load(open('dashboard/data.json',encoding='utf-8'))['generated_ms'])")
+          echo "generated_ms=$ms" >> "$GITHUB_OUTPUT"
+          echo "built generated_ms=$ms"
+
       - name: Upload Pages artifact
         id: upload
         if: steps.publish.outcome == 'success'
@@ -78,6 +91,12 @@ jobs:
     needs: publish
     if: needs.publish.outputs.has_dashboard == 'true'
     runs-on: ubuntu-latest
+    # 核对卡住时要空提交并 workflow_dispatch;不给 lending-bot 加 push 触发
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+      actions: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -85,3 +104,22 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Verify public dashboard freshness
+        env:
+          BUILT_GENERATED_MS: ${{ needs.publish.outputs.generated_ms }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # 部署后传播:先等再查,重试几次(秒,逗号分隔)
+          PAGES_VERIFY_WAITS_SEC: "45,30,30,45"
+        run: PYTHONPATH=src python -m lending.pages_verify
