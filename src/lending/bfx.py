@@ -18,7 +18,7 @@ API_BASE = "https://api.bitfinex.com"
 # 仓库根目录(config.json 在这里;本文件在 src/lending/ 下)
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_DIR = REPO_ROOT  # 兼容旧名
-MAX_PERIOD_DAYS = 7          # 流动性红线:任何挂单天期都不得超过一周
+MAX_PERIOD_DAYS = 30         # 用户规则:新挂单天期 30 天(1 个月);config 更大也会被压回
 MIN_PERIOD_DAYS = 2          # Bitfinex 最短放贷天期
 TRADES_LIMIT = 10000         # 公开成交端点单次最多回传笔数
 

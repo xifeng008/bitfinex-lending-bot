@@ -19,27 +19,28 @@ from lending.pricing import (
 CFG = {
     "min_offer_size": 150, "max_offer_size": 5000, "num_ladder_steps": 4,
     "min_daily_rate_pct": 0.01, "start_percentile": 80, "floor_percentile": 40,
-    "decay_minutes": 90, "max_period_days": 7, "reprice_tolerance_pct": 0.5,
+    "decay_minutes": 90, "max_period_days": 30, "reprice_tolerance_pct": 0.5,
     "rung_spread_percentile": 5, "fast_fill_share": 0,
     "switch_to_short_after_minutes": 45,
 }
 
 
-def test_period_never_exceeds_one_week():
-    assert clamp_period(120) == 7
-    assert clamp_period(30) == 7
+def test_period_never_exceeds_max_period_days():
+    # MAX_PERIOD_DAYS=30: config 更大也压回 30
+    assert clamp_period(120) == 30
+    assert clamp_period(30) == 30
     assert clamp_period(7) == 7
     assert clamp_period(1) == 2
     assert clamp_period("abc") == 2
-    cfg = dict(CFG, max_period_days=120)  # 设定档乱设也压回 7
-    assert pick_period(0.05, market=120, spike_rate_pct=0.03, cfg=cfg) == 7
-    assert pick_period(0.05, market=2, spike_rate_pct=0.03, cfg=cfg) == 7
+    cfg = dict(CFG, max_period_days=120)
+    assert pick_period(0.05, market=120, spike_rate_pct=0.03, cfg=cfg) == 30
+    assert pick_period(0.05, market=30, spike_rate_pct=0.03, cfg=cfg) == 30
 
 
 def test_pick_period_spike_lock_only_when_rate_hits_threshold():
     assert pick_period(0.02, market=2, spike_rate_pct=0.03, cfg=CFG) == 2
-    assert pick_period(0.03, market=2, spike_rate_pct=0.03, cfg=CFG) == 7
-    assert pick_period(0.02, market=7, spike_rate_pct=0.03, cfg=CFG) == 7
+    assert pick_period(0.03, market=2, spike_rate_pct=0.03, cfg=CFG) == 30  # 尖峰锁到上限
+    assert pick_period(0.02, market=30, spike_rate_pct=0.03, cfg=CFG) == 30
     assert pick_period(0.09, market=2, spike_rate_pct=0.0, cfg=CFG) == 2  # 无门槛就不锁
     assert pick_period(0.09, market=2, spike_rate_pct=0.03, cfg=dict(CFG, max_period_days=5)) == 5
 
@@ -118,17 +119,28 @@ def test_split_amount_never_exceeds_available_and_no_dust():
     assert len(parts) == 24
 
 
+def test_split_amount_about_500_with_steps_one():
+    cfg = dict(CFG, max_offer_size=500, num_ladder_steps=1)
+    assert split_amount(500, cfg) == [500.0]
+    assert split_amount(1000, cfg) == [500.0, 500.0]
+    parts = split_amount(700, cfg)
+    assert len(parts) == 2 and all(p == 350.0 for p in parts)  # 约 500 一笔,不是 4×175
+    parts = split_amount(623, cfg)
+    assert len(parts) == 2 and sum(parts) <= 623 and all(p >= 150 for p in parts)
+    assert split_amount(149, cfg) == []
+
+
 def test_plan_picks_better_market_and_falls_back():
     bands = {2: [0.01, 0.012, 0.014, 0.016, 0.018], 7: [0.02, 0.022, 0.024, 0.026, 0.028]}
-    # 默认 share=0:每笔都挑目标价最高的市场(7 天)
+    # 默认 share=0:每笔都挑目标价最高的市场(7 天);period 由 pick_period 决定
     plan = plan_new_offers(623, bands, spike_rate_pct=0.05, cfg=CFG)
     assert len(plan) == 4 and all(market == 7 and period == 7 for _, _, period, market in plan)
-    assert all(rate >= 0.026 - 1e-9 for _, rate, _, _ in plan)  # 第 80 分位,且不超过 band high
+    assert all(rate >= 0.026 - 1e-9 for _, rate, _, _ in plan)
     assert all(rate <= 0.028 + 1e-9 for _, rate, _, _ in plan)
     plan = plan_new_offers(623, {2: bands[2], 7: []}, spike_rate_pct=0.05, cfg=CFG)
     assert all(market == 2 and period == 2 for _, _, period, market in plan)
     plan = plan_new_offers(623, {2: bands[2], 7: []}, spike_rate_pct=0.015, cfg=CFG)
-    assert all(period == 7 for _, _, period, _ in plan)              # 尖峰锁仓(仍不超过一周)
+    assert all(period == 30 for _, _, period, _ in plan)  # 尖峰锁到 MAX_PERIOD_DAYS
     assert plan_new_offers(623, {2: [], 7: []}, 0, CFG) == []
     assert plan_new_offers(100, bands, 0, CFG) == []
 
@@ -259,20 +271,20 @@ def test_weak_tape_cannot_go_below_user_floor():
     assert abs(destination_rate(clearing, CLR) - 0.0322) < 1e-9
     assert abs(offer_target(0.0322, 0, clearing, CLR) - 0.0322) < 1e-9
     assert abs(offer_target(0.0322, 90, clearing, CLR) - 0.0322) < 1e-9
-    plan = plan_new_offers(623, {2: [0.02], 7: [0.02]}, 0.05, CLR, clearing_by_market={7: clearing})
-    assert plan and all(market == 7 and period == 7 and abs(rate - 0.0322) < 1e-9 for _, rate, period, market in plan)
+    plan = plan_new_offers(2000, {30: [0.02]}, 0.05, CLR, clearing_by_market={30: clearing})
+    assert plan and all(market == 30 and period == 30 and abs(rate - 0.0322) < 1e-9 for _, rate, period, market in plan)
 
 
-def test_strong_tape_above_floor_is_followed():
+def test_strong_tape_does_not_raise_above_floor_without_preferred():
     fills, now = _fills([(0.0360, 2000, 8), (0.0370, 4000, 4), (0.0376, 3000, 1)])
     clearing = clearing_rate(fills, [], CLR, now_ms=now)
     assert clearing is not None and clearing >= 0.0370
+    # 无 preferred 时新单挂在 min_daily,不追高 tape
     dest = destination_rate(clearing, CLR)
-    assert dest >= 0.0370 and dest > 0.0322
-    # 新单跟市;由低位立刻上调
-    assert offer_target(0.0322, 10, clearing, CLR) == dest
-    plan = plan_new_offers(623, {7: [0.036, 0.037, 0.0376]}, 0.05, CLR, clearing_by_market={7: clearing})
-    assert all(rate == dest and market == 7 for _, rate, _, market in plan)
+    assert abs(dest - 0.0322) < 1e-12
+    pref_cfg = dict(CLR, preferred_daily_rate_pct=0.0376)
+    dest2 = destination_rate(clearing, pref_cfg)
+    assert abs(dest2 - 0.0376) < 1e-12
 
 
 def test_stale_high_tail_ignored_after_break():
@@ -292,19 +304,21 @@ def test_stale_high_tail_ignored_after_break():
     assert abs(destination_rate(clearing, CLR) - 0.0322) < 1e-9
 
 
-def test_offers_decay_rather_than_instant_dump():
+def test_offers_step_down_not_instant_dump():
     clearing = 0.020
     floor = 0.0322
-    # 无最佳 bid 时:刚挂在 0.037 不能一轮砍到下限,按 decay 靠拢
-    assert abs(offer_target(0.037, 0, clearing, CLR) - 0.037) < 1e-9
-    mid = offer_target(0.037, 45, clearing, CLR)
-    assert abs(mid - (0.037 - (0.037 - floor) * 0.5)) < 1e-9
-    assert 0.034 < mid < 0.035
-    assert abs(offer_target(0.037, 90, clearing, CLR) - floor) < 1e-9
-    assert abs(offer_target(0.037, 180, clearing, CLR) - floor) < 1e-9
-    # 全过程不低于下限
-    for age in (0, 1, 15, 45, 89, 90, 200):
-        assert offer_target(0.037, age, clearing, CLR) >= floor - 1e-12
+    cfg = dict(CLR, rate_step_pct=0.001, rate_step_minutes=120)
+    # 刚挂在 0.037:年龄 0 不降;2 小时后降一档 0.001
+    assert abs(offer_target(0.037, 0, clearing, cfg) - 0.037) < 1e-9
+    assert abs(offer_target(0.037, 119, clearing, cfg, current_rate=0.037) - 0.037) < 1e-9
+    assert abs(offer_target(0.037, 120, clearing, cfg, current_rate=0.037) - 0.036) < 1e-9
+    # 单次最多降 0.001:即使年龄很长,相对 current_rate 只砍一档
+    assert abs(offer_target(0.037, 10_000, clearing, cfg, current_rate=0.037) - 0.036) < 1e-9
+    # 最终不低于下限
+    r = 0.037
+    for age in (0, 120, 240, 360, 480, 600):
+        r = offer_target(0.037, age, clearing, cfg, current_rate=r)
+        assert r >= floor - 1e-12
 
 
 def test_cheap_outlier_prints_do_not_set_clearing():
@@ -327,10 +341,13 @@ def test_cheap_outlier_prints_do_not_set_clearing():
     assert solid_borrow_rate(book_asks, fills, CLR) is None
 
 
-def test_plan_new_offers_stays_on_7d_when_switch_off():
-    plan = plan_new_offers(2000, {2: [0.02, 0.021], 7: []}, 0.05, CLR,
-                           clearing_by_market={7: 0.020})
-    assert plan and all(market == 7 and period == 7 and abs(rate - 0.0322) < 1e-9 for _, rate, period, market in plan)
+def test_plan_new_offers_stays_on_max_period_when_switch_off():
+    # clearing_by_market 以 MAX_PERIOD_DAYS 为键时强制走最长天期
+    plan = plan_new_offers(2000, {2: [0.02, 0.021], 30: []}, 0.05, CLR,
+                           clearing_by_market={30: 0.020})
+    assert plan and all(market == 30 and period == 30 for _, rate, period, market in plan)
+    # CLR 无 preferred 时 destination=min_daily 0.0322
+    assert all(abs(rate - 0.0322) < 1e-9 for _, rate, _, _ in plan)
 
 
 def test_parse_funding_book_splits_bid_ask():
@@ -370,10 +387,11 @@ def test_clearing_capped_at_live_best_bid():
     assert capped <= 0.036675
     assert abs(capped - hang_bid_rate(0.036675, CLR)) < 1e-12
     dest = destination_rate(capped, CLR)
-    assert dest > 0.0322
-    assert dest <= 0.036675
-    plan = plan_new_offers(2023.26, {7: [0.036, 0.0369]}, 0.05, CLR, clearing_by_market={7: capped})
-    assert plan and all(abs(rate - dest) < 1e-12 and market == 7 for _, rate, _, market in plan)
+    # 无 preferred:新单落在下限,不追 capped bid
+    assert abs(dest - 0.0322) < 1e-12
+    pref_cfg = dict(CLR, preferred_daily_rate_pct=0.036)
+    dest_p = destination_rate(capped, pref_cfg)
+    assert abs(dest_p - hang_bid_rate(0.036675, CLR)) < 1e-9 or dest_p <= 0.036
 
 
 def test_stale_1h_high_ignored_when_above_bid():
@@ -390,32 +408,28 @@ def test_stale_1h_high_ignored_when_above_bid():
     assert clearing < high
 
 
-def test_prompt_reprice_when_offer_above_best_bid():
-    """挂在最佳 bid 上方时下一轮立刻降到可成交目标,不等 90 分钟衰减。"""
+def test_no_instant_dump_when_offer_above_best_bid():
+    """高于最佳 bid 也不一轮砍到清算价,只按 0.001 / 2h 阶梯降。"""
     bid = 0.036675
-    clearing = hang_bid_rate(bid, CLR)  # ~0.03665
-    # age=0 也立刻降
-    assert abs(offer_target(0.0369, 0, clearing, CLR, best_bid=bid) - destination_rate(clearing, CLR)) < 1e-12
-    assert abs(offer_target(0.0369, 5, clearing, CLR, best_bid=bid) - destination_rate(clearing, CLR)) < 1e-12
-    # 仍高于目标但未越过 bid:继续衰减(例如从 bid 降到下限)
-    soft = offer_target(0.0366, 0, 0.020, CLR, best_bid=bid)
-    assert abs(soft - 0.0366) < 1e-12  # age 0,无越过 bid,先不动
-    mid = offer_target(0.0366, 45, 0.020, CLR, best_bid=bid)
-    assert mid < 0.0366 and mid > 0.0322
+    clearing = hang_bid_rate(bid, CLR)
+    cfg = dict(CLR, rate_step_pct=0.001, rate_step_minutes=120)
+    assert abs(offer_target(0.0369, 0, clearing, cfg, best_bid=bid, current_rate=0.0369) - 0.0369) < 1e-12
+    assert abs(offer_target(0.0369, 120, clearing, cfg, best_bid=bid, current_rate=0.0369) - 0.0359) < 1e-12
+    soft = offer_target(0.0366, 0, 0.020, cfg, best_bid=bid, current_rate=0.0366)
+    assert abs(soft - 0.0366) < 1e-12
 
 
 def test_floor_still_applied_last_with_bid_cap():
     fills, now = _fills([(0.0197, 3000, 3), (0.0200, 5000, 2)])
-    bids = [(0.0210, 5000.0)]  # bid 也低于下限
+    bids = [(0.0210, 5000.0)]
     clearing = clearing_rate(fills, [], CLR, now_ms=now, book_bids=bids)
     assert clearing is not None and clearing <= 0.0210
     assert abs(destination_rate(clearing, CLR) - 0.0322) < 1e-9
-    # bid 高于下限时跟 bid(封顶后)
     fills2, now2 = _fills([(0.0400, 5000, 2)])
     bids2 = [(0.036675, 3000.0)]
     c2 = clearing_rate(fills2, [], CLR, now_ms=now2, book_bids=bids2)
-    d2 = destination_rate(c2, CLR)
-    assert 0.0322 < d2 <= 0.036675
+    # 无 preferred 不追高
+    assert abs(destination_rate(c2, CLR) - 0.0322) < 1e-12
 
 
 def test_api_failure_guard_no_book_only_crash():
@@ -446,88 +460,96 @@ def test_preferred_hang_caps_above_035_even_if_bid_is_higher():
     assert clearing is not None and clearing > 0.035  # 市价/bid 仍高于偏好
     dest = destination_rate(clearing, PREF)
     assert abs(dest - 0.035) < 1e-12
-    plan = plan_new_offers(2023.24, {7: [0.0367, 0.0369]}, 0.05, PREF, clearing_by_market={7: clearing})
-    assert plan and all(abs(rate - 0.035) < 1e-12 and market == 7 and period == 7
+    plan = plan_new_offers(2023.24, {30: [0.0367, 0.0369]}, 0.05, PREF, clearing_by_market={30: clearing})
+    assert plan and all(abs(rate - 0.035) < 1e-12 and market == 30 and period == 30
                         for _, rate, period, market in plan)
 
 
-def test_preferred_still_capped_by_live_bid_when_bid_below_035():
-    """最佳 bid 低于 0.035 时跟 bid(略微 undercut),不挂在簿上方。"""
+def test_preferred_hang_ignores_low_bid_for_starting_price():
+    """起始挂牌价 FRR/偏好,不因低 bid 一轮砸下去;清算价仍可被 bid 封顶。"""
     fills, now = _fills([(0.0340, 3000, 3), (0.0342, 2000, 1)])
     bids = [(0.0340, 5000.0)]
     clearing = clearing_rate(fills, [], PREF, now_ms=now, book_bids=bids)
     assert clearing is not None
     assert clearing <= 0.0340
-    assert abs(clearing - hang_bid_rate(0.0340, PREF)) < 1e-12
-    dest = destination_rate(clearing, PREF)
-    assert dest > 0.0322
-    assert dest <= 0.0340
-    assert dest < 0.035
+    dest = destination_rate(clearing, PREF)  # 年龄 0 → 偏好 0.035
+    assert abs(dest - 0.035) < 1e-12
 
 
 def test_preferred_floor_still_applied_last():
     fills, now = _fills([(0.0197, 3000, 3), (0.0200, 5000, 2)])
     bids = [(0.0210, 5000.0)]
     clearing = clearing_rate(fills, [], PREF, now_ms=now, book_bids=bids)
-    assert abs(destination_rate(clearing, PREF) - 0.0322) < 1e-9
-    # 无行情时默认挂偏好价(仍不低于下限)
+    # 新单挂偏好,不跟低清算价
+    assert abs(destination_rate(clearing, PREF) - 0.035) < 1e-12
     assert abs(destination_rate(None, PREF) - 0.035) < 1e-12
     assert abs(destination_rate(None, CLR) - 0.0322) < 1e-12
 
 
-def test_prompt_reprice_down_to_preferred_from_0367():
-    """已挂 0.0367、即便低于最佳 bid 0.0369,下一轮也立刻降到 0.035,不等衰减。"""
-    bid = 0.0369
-    clearing = hang_bid_rate(bid, PREF)  # ~0.036875,高于偏好
-    dest = destination_rate(clearing, PREF)
-    assert abs(dest - 0.035) < 1e-12
-    assert abs(offer_target(0.0367, 0, clearing, PREF, best_bid=bid) - 0.035) < 1e-12
-    assert abs(offer_target(0.0369, 5, clearing, PREF, best_bid=bid) - 0.035) < 1e-12
-    # 已按 0.035 挂出、市场走弱:不立刻砍到下限,按 decay 靠拢
-    soft = offer_target(0.035, 0, 0.020, PREF, best_bid=None)
-    assert abs(soft - 0.035) < 1e-12
-    mid = offer_target(0.035, 45, 0.020, PREF, best_bid=None)
-    assert abs(mid - (0.035 - (0.035 - 0.0322) * 0.5)) < 1e-9
-    assert mid > 0.0322
-    assert abs(offer_target(0.035, 90, 0.020, PREF, best_bid=None) - 0.0322) < 1e-12
-    for age in (0, 1, 15, 45, 89, 90, 200):
-        assert offer_target(0.035, age, 0.020, PREF) >= 0.0322 - 1e-12
+def test_step_down_from_start_not_linear_dump():
+    """从出生价按 2 小时 / 0.001 降,不一轮砍到下限。"""
+    cfg = dict(PREF, rate_step_pct=0.001, rate_step_minutes=120)
+    # start_rate 是出生价;年龄 0 保持
+    assert abs(offer_target(0.035, 0, 0.020, cfg, current_rate=0.035) - 0.035) < 1e-12
+    assert abs(offer_target(0.035, 120, 0.020, cfg, current_rate=0.035) - 0.034) < 1e-12
+    assert abs(offer_target(0.035, 240, 0.020, cfg, current_rate=0.034) - 0.033) < 1e-12
+    # 不低于 CLR 下限 0.0322
+    r = 0.035
+    for age in range(0, 1200, 120):
+        r = offer_target(0.035, age, 0.020, cfg, current_rate=r)
+        assert r >= 0.0322 - 1e-12
 
 
-# ---- 年化最低 9%(0.0247%/日),挂满 24 小时仍未成交才允许低于下限 ----
-FLOOR9 = dict(CFG, min_daily_rate_pct=0.0247, preferred_daily_rate_pct=0.030,
-              floor_hold_minutes=1440, decay_minutes=90)
+# ---- 牌价 FRR 起始 + 0.026/0.025 阶梯下限 ----
+STEP = dict(CFG, min_daily_rate_pct=0.026, absolute_min_daily_rate_pct=0.025,
+            preferred_daily_rate_pct=0.03335013698630137,  # 例: FRR×100
+            floor_hold_minutes=1440, rate_step_pct=0.001, rate_step_minutes=120)
 
 
-def test_new_offers_never_below_9pct_floor():
-    plan = plan_new_offers(5000, {7: [0.013, 0.014]}, 0.05, FLOOR9, clearing_by_market={7: 0.0133})
-    assert plan and all(abs(rate - 0.0247) < 1e-12 for _, rate, _, _ in plan)
-    assert abs(destination_rate(0.0133, FLOOR9) - 0.0247) < 1e-12
+def test_new_offers_start_at_frr_not_below_floor():
+    plan = plan_new_offers(2000, {30: [0.013, 0.014]}, 0.05, STEP,
+                           clearing_by_market={30: 0.0133})
+    assert plan and all(abs(rate - 0.03335013698630137) < 1e-12 for _, rate, _, _ in plan)
+    assert all(period == 30 and market == 30 for _, _, period, market in plan)
+    # FRR 低于 0.026 时起始抬到 0.026
+    low = dict(STEP, preferred_daily_rate_pct=0.020)
+    assert abs(destination_rate(0.013, low) - 0.026) < 1e-12
 
 
-def test_offer_under_24h_cannot_go_below_floor():
-    for idle in (0, 60, 600, 1439):
-        for age in (0, 90, 600):
-            t = offer_target(0.030, age, 0.0133, FLOOR9, best_bid=0.0140, idle_minutes=idle)
-            assert t >= 0.0247 - 1e-12, (idle, age, t)
+def test_step_schedule_from_frr_every_two_hours():
+    start = 0.03335013698630137
+    assert abs(offer_target(start, 0, 0.013, STEP, current_rate=start) - start) < 1e-12
+    assert abs(offer_target(start, 120, 0.013, STEP, current_rate=start) - (start - 0.001)) < 1e-12
+    assert abs(offer_target(start, 240, 0.013, STEP, current_rate=start - 0.001) - (start - 0.002)) < 1e-12
+    # 走过多档后停在 0.026,不跳到 0.025
+    r = start
+    for age in range(0, 120 * 20, 120):
+        r = offer_target(start, age, 0.013, STEP, current_rate=r, floor_idle_minutes=0)
+    assert abs(r - 0.026) < 1e-12
 
 
-def test_offer_between_floor_and_preferred_follows_tape():
-    assert abs(destination_rate(0.0270, FLOOR9) - 0.0270) < 1e-12
-    assert abs(destination_rate(0.0350, FLOOR9) - 0.030) < 1e-12
+def test_at_026_under_24h_cannot_go_to_025():
+    for floor_idle in (0, 60, 600, 1439):
+        t = offer_target(0.026, 10_000, 0.0133, STEP, current_rate=0.026,
+                         floor_idle_minutes=floor_idle)
+        assert abs(t - 0.026) < 1e-12, floor_idle
 
 
-def test_offer_after_24h_idle_may_follow_tape_below_floor():
-    # 进程重启后衰减计时 age 归零,但 idle 已满 24 小时 → 仍可低于下限跟市
-    t = offer_target(0.0247, 0, 0.0133, FLOOR9, best_bid=None, idle_minutes=1440)
-    assert abs(t - 0.0133) < 1e-12
-    t = offer_target(0.0247, 5, 0.0150, FLOOR9, best_bid=0.0150, idle_minutes=2000)
-    assert abs(t - 0.0150) < 1e-12
-    # 没有清算价时不乱砸,仍挂偏好价
-    assert abs(destination_rate(None, FLOOR9, 2000) - 0.030) < 1e-12
+def test_at_026_over_24h_one_step_to_025_never_lower():
+    t = offer_target(0.026, 10_000, 0.0133, STEP, current_rate=0.026,
+                     floor_idle_minutes=1440)
+    assert abs(t - 0.025) < 1e-12
+    t = offer_target(0.025, 20_000, 0.0133, STEP, current_rate=0.025,
+                     floor_idle_minutes=10_000)
+    assert abs(t - 0.025) < 1e-12  # 绝不低于 0.025,不会到 0.013
+
+
+def test_destination_caps_at_preferred_not_tape_high():
+    assert abs(destination_rate(0.040, STEP) - 0.03335013698630137) < 1e-12
+    assert abs(destination_rate(None, STEP) - 0.03335013698630137) < 1e-12
 
 
 def test_floor_hold_disabled_when_zero():
-    cfg = dict(FLOOR9, floor_hold_minutes=0)
-    t = offer_target(0.0247, 5000, 0.0133, cfg, idle_minutes=5000)
-    assert abs(t - 0.0247) < 1e-12
+    cfg = dict(STEP, floor_hold_minutes=0)
+    t = offer_target(0.026, 5000, 0.0133, cfg, current_rate=0.026, floor_idle_minutes=5000)
+    assert abs(t - 0.026) < 1e-12

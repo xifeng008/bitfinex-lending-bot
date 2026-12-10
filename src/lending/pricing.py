@@ -10,7 +10,7 @@ import math
 from lending.bfx import MAX_PERIOD_DAYS, MIN_PERIOD_DAYS, PT_AMOUNT, PT_MTS, PT_PERIOD, PT_RATE
 
 def clamp_period(days) -> int:
-    """天期硬性限制在 [MIN_PERIOD_DAYS, MAX_PERIOD_DAYS],config 设错也不会锁仓超过一周。"""
+    """天期硬性限制在 [MIN_PERIOD_DAYS, MAX_PERIOD_DAYS],config 设错也不会超过上限。"""
     try:
         days = int(days)
     except (TypeError, ValueError):
@@ -76,27 +76,38 @@ def target_rate(rates: list[float], cfg: dict, age_minutes: float, rung: int = 0
 def split_amount(available: float, cfg: dict) -> list[float]:
     """把可用资金等分成多笔,每笔介于 [min_offer_size, max_offer_size],金额截到分为止。
 
-    先用「资金 ÷ 最小额」决定笔数再等分,天然不会产生低于最小额的零头单;
-    金额一律无条件舍去到 0.01,总和才不会因浮点尾差超过余额被交易所拒单。
+    num_ladder_steps<=1 时按约 max_offer_size 拆(用户规则约 500):n=ceil(available/max_size),
+    避免 steps=4 把 700 拆成四笔 ~175。steps>1 时保留旧 ladder 行为。
+    每笔仍 >= min_offer_size(Bitfinex 最少 150)。金额一律无条件舍去到 0.01。
     """
     min_size = float(cfg.get("min_offer_size", 150))
     max_size = float(cfg.get("max_offer_size", 0)) or None
     steps = max(1, int(cfg.get("num_ladder_steps", 4)))
     if available < min_size:
         return []
-    n = min(steps, int(available // min_size))
-    if max_size:
-        n = max(n, math.ceil(available / max_size))
+    n_by_max = math.ceil(available / max_size) if max_size else 1
+    if steps <= 1:
+        n = max(1, n_by_max)
+    else:
+        n = min(steps, int(available // min_size))
+        if max_size:
+            n = max(n, n_by_max)
     n = max(1, min(n, int(available // min_size)))
     chunk = math.floor(available / n * 100) / 100
     return [chunk] * n if chunk >= min_size else []
 
 
 def pick_period(rate_pct: float, market: int, spike_rate_pct: float, cfg: dict) -> int:
-    """天期:7 天期市场成交的就是 7 天;2 天期市场的单,只有利率高到「近一周尖峰」才锁满上限。"""
+    """天期:定价市场天期 > 最短天期时沿用该市场(封顶 max_period_days);
+
+    最短天期市场的单,只有利率高到「近一周尖峰」才锁满上限。
+    """
     max_days = clamp_period(cfg.get("max_period_days", MAX_PERIOD_DAYS))
-    if market >= MAX_PERIOD_DAYS:
-        return min(max_days, clamp_period(market))
+    market_days = clamp_period(market)
+    if market_days >= max_days:
+        return max_days
+    if market_days > MIN_PERIOD_DAYS:
+        return market_days
     if spike_rate_pct > 0 and rate_pct >= spike_rate_pct:
         return max_days
     return MIN_PERIOD_DAYS
@@ -401,7 +412,11 @@ def clearing_rate(fills: list[Fill], book_asks: list[BookLevel] | None,
 
 
 def preferred_hang_rate(cfg: dict) -> float | None:
-    """用户选定的偏好挂单价(日利率%)。<=0 或未设表示不封顶、不作为默认挂价。"""
+    """本轮最高/起始挂单价(日利率%)。
+
+    实盘由 bot 每轮写入 preferred_daily_rate_pct = max(FRR×100, min_daily_rate_pct),
+    FRR 来自公开 ticker(如 fUST 第一项)。<=0 或未设表示没有偏好封顶。
+    """
     raw = cfg.get("preferred_daily_rate_pct")
     if raw is None or raw == "":
         return None
@@ -411,14 +426,20 @@ def preferred_hang_rate(cfg: dict) -> float | None:
         return None
     if value <= 0:
         return None
-    return value
+    normal = float(cfg.get("min_daily_rate_pct", 0.0))
+    return max(value, normal)
 
 
 DEFAULT_FLOOR_HOLD_MINUTES = 1440.0  # 24 小时
+DEFAULT_RATE_STEP_PCT = 0.001
+DEFAULT_RATE_STEP_MINUTES = 120.0  # 每 2 小时降一档
 
 
 def floor_hold_minutes(cfg: dict) -> float:
-    """挂单至少要挂满多少分钟才允许低于 min_daily_rate_pct。<=0 表示永不放宽。"""
+    """挂单在正常下限(min_daily_rate_pct)上至少挂满多少分钟,才允许再降一档到绝对下限。
+
+    <=0 表示永不放宽到绝对下限以下的那一档。计时从「到达正常下限」起算,不是从首次挂出起算。
+    """
     raw = cfg.get("floor_hold_minutes", DEFAULT_FLOOR_HOLD_MINUTES)
     if raw is None or raw == "":
         return DEFAULT_FLOOR_HOLD_MINUTES
@@ -428,73 +449,137 @@ def floor_hold_minutes(cfg: dict) -> float:
         return DEFAULT_FLOOR_HOLD_MINUTES
 
 
-def floor_relaxed(age_minutes: float, cfg: dict) -> bool:
-    hold = floor_hold_minutes(cfg)
-    return hold > 0 and age_minutes >= hold
+def rate_step_pct(cfg: dict) -> float:
+    """每次降价的日利率步长%(默认 0.001)。单次重挂绝不超过这一档。"""
+    raw = cfg.get("rate_step_pct", DEFAULT_RATE_STEP_PCT)
+    try:
+        step = float(raw)
+    except (TypeError, ValueError):
+        step = DEFAULT_RATE_STEP_PCT
+    return step if step > 0 else DEFAULT_RATE_STEP_PCT
 
 
-def effective_floor(cfg: dict, age_minutes: float = 0.0) -> float:
+def rate_step_minutes(cfg: dict) -> float:
+    """相邻两档之间最少间隔分钟数(默认 120 = 2 小时)。"""
+    raw = cfg.get("rate_step_minutes", DEFAULT_RATE_STEP_MINUTES)
+    try:
+        minutes = float(raw)
+    except (TypeError, ValueError):
+        minutes = DEFAULT_RATE_STEP_MINUTES
+    return minutes if minutes > 0 else DEFAULT_RATE_STEP_MINUTES
+
+
+def absolute_min_daily_rate(cfg: dict) -> float:
+    """绝对日利率下限%。用户规则:永不低于 0.025;旧版 24h 后降到 0.0/跟市已删除。"""
+    normal = float(cfg.get("min_daily_rate_pct", 0.0))
+    raw = cfg.get("absolute_min_daily_rate_pct")
+    if raw is None or raw == "":
+        return normal
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return normal
+    return value
+
+
+def effective_floor(cfg: dict, age_minutes: float = 0.0,
+                    floor_idle_minutes: float = 0.0) -> float:
     """当前生效的利率下限(日利率%)。
 
-    用户规则:年化最低约 9%(min_daily_rate_pct=0.0247%/日),除非挂单满
-    floor_hold_minutes(默认 1440 分钟 = 24 小时)仍无人买入,才允许低于该下限
-    跟随现时 bid/清算价抢成交。新资金(年龄 0)永远受下限约束。
+    正常下限 min_daily_rate_pct(0.026)。只有已经在该下限上挂满
+    floor_hold_minutes(默认 1440 分钟 = 24 小时)后,才放开到
+    absolute_min_daily_rate_pct(0.025)。绝不返回 0.0。
     """
-    if floor_relaxed(age_minutes, cfg):
-        return 0.0
-    return float(cfg.get("min_daily_rate_pct", 0.0))
+    normal = float(cfg.get("min_daily_rate_pct", 0.0))
+    absolute = absolute_min_daily_rate(cfg)
+    hold = floor_hold_minutes(cfg)
+    if hold > 0 and floor_idle_minutes >= hold:
+        return min(normal, absolute) if absolute > 0 else normal
+    return normal
 
 
-def destination_rate(clearing: float | None, cfg: dict, age_minutes: float = 0.0) -> float:
-    """最终要靠拢的利率:清算价先封在 preferred_daily_rate_pct,再与下限取高。
+def stepped_hang_rate(age_minutes: float, floor_idle_minutes: float, cfg: dict,
+                      hang_start: float | None = None) -> float:
+    """按时间阶梯从起始价向下走,每档恰好 rate_step_pct,间隔 rate_step_minutes。
 
-    用户偏好挂价(当前 0.035)是「起始/上限」,不会为了追 7 天期最高 bid
-    或 1h 高点而挂得更高;若现时最佳 bid 更低,则跟 bid,以免挂在簿上方。
-    从未低于 min_daily_rate_pct。
+    起始价优先用 hang_start(既有挂单出生时的 FRR 日利率%),否则用本轮 preferred
+    (公开 ticker FRR×100,且不低于 min_daily_rate_pct)。例如 FRR 日利率%≈0.03335
+    (年化约 12.17%),每 2 小时降 0.001:
+      0.03335 → 0.03235 → 0.03135 → … → 停在 0.026(不要跳过正常下限)。
+    已在 0.026 且 floor_idle_minutes ≥ 24h 后,再降一档到 0.025;绝不低于绝对下限。
     """
-    floor = effective_floor(cfg, age_minutes)
     preferred = preferred_hang_rate(cfg)
-    if clearing is None:
-        return max(floor, preferred) if preferred is not None else floor
-    rate = clearing
-    if preferred is not None:
-        rate = min(rate, preferred)
-    return max(floor, rate)
+    normal = float(cfg.get("min_daily_rate_pct", 0.0))
+    absolute = absolute_min_daily_rate(cfg)
+    step = rate_step_pct(cfg)
+    interval = rate_step_minutes(cfg)
+
+    if hang_start is not None:
+        start = max(float(hang_start), normal)
+    elif preferred is not None:
+        start = preferred
+    else:
+        start = normal
+    if age_minutes <= 0 or interval <= 0:
+        rate = start
+    else:
+        taken = int(age_minutes // interval)
+        rate = start - taken * step
+
+    # 夹在正常下限:下一档若会跌破 0.026,停在 0.026
+    if rate < normal:
+        rate = normal
+
+    # 在正常下限挂满 24h 后,才允许再降一档到绝对下限
+    if rate <= normal + 1e-12:
+        hold = floor_hold_minutes(cfg)
+        if hold > 0 and floor_idle_minutes >= hold:
+            rate = max(absolute, normal - step)
+            rate = max(rate, absolute)
+
+    return max(rate, absolute if absolute > 0 else normal)
+
+
+def destination_rate(clearing: float | None, cfg: dict, age_minutes: float = 0.0,
+                     floor_idle_minutes: float = 0.0,
+                     hang_start: float | None = None) -> float:
+    """最终要靠拢的利率:时间阶梯挂价,不因低清算价一轮砸到下限。
+
+    新单(年龄 0)挂在本轮牌价 FRR 日利率%(写入 preferred_daily_rate_pct)。
+    清算价只用于「向上」不超过偏好的跟市;向下只走 0.001 阶梯。
+    """
+    scheduled = stepped_hang_rate(age_minutes, floor_idle_minutes, cfg, hang_start=hang_start)
+    preferred = preferred_hang_rate(cfg)
+    if clearing is not None and preferred is not None and clearing > scheduled:
+        scheduled = min(clearing, preferred)
+    return scheduled
 
 
 def offer_target(start_rate: float, age_minutes: float, clearing: float | None,
                  cfg: dict, best_bid: float | None = None,
-                 idle_minutes: float | None = None) -> float:
-    """既有挂单的目标价:向上立刻跟上;高于偏好挂价或现时最佳 bid 则立刻降到目标。
+                 idle_minutes: float | None = None,
+                 floor_idle_minutes: float | None = None,
+                 current_rate: float | None = None) -> float:
+    """既有挂单的目标价:从出生时的起始价按 0.001 阶梯下降,单次重挂最多降一档。
 
-    已按偏好价(如 0.035)挂出、市场走弱时,才按 decay_minutes 线性降到下限,
-    不会一轮砍到下限以下。
+    不再因为 start_rate > best_bid 或低清算价而一轮砍到 dest/下限。
+    floor_idle_minutes: 已在正常下限(0.026)上挂着的分钟数;满 24h 才允许到 0.025。
+    idle_minutes 保留参数兼容旧呼叫,但不再把下限放开到 0。
     """
-    # 24 小时下限例外看「资金挂着等人借」的时长 idle_minutes(跨重挂保留),
-    # 不看衰减用的 age_minutes(进程重启会归零)。未传时退回 age_minutes。
-    floor_age = age_minutes if idle_minutes is None else max(age_minutes, idle_minutes)
-    dest = destination_rate(clearing, cfg, floor_age)
-    if start_rate <= dest:
-        return dest
-    preferred = preferred_hang_rate(cfg)
-    # 高于用户偏好挂价(0.0367 vs 0.035)或挂在最佳 bid 上方:下一轮立刻降到 dest
-    if preferred is not None and start_rate > preferred + 1e-12:
-        return dest
-    if best_bid is not None and start_rate > best_bid + 1e-12:
-        return dest
-    # 挂满 floor_hold_minutes 仍没人借:下限已放宽,直接降到 dest(可低于 min_daily_rate_pct),
-    # 不再受衰减计时影响(衰减计时在进程重启后会归零)。
-    if floor_relaxed(floor_age, cfg):
-        return dest
-    decay = float(cfg.get("decay_minutes", 90))
-    if decay <= 0 or age_minutes <= 0:
-        return max(start_rate, dest)
-    frac = min(1.0, age_minutes / decay)
-    return start_rate - (start_rate - dest) * frac
+    floor_idle = 0.0 if floor_idle_minutes is None else float(floor_idle_minutes)
+    # 既有挂单从出生起始价阶梯下降,不因本轮 FRR 波动把整条梯子抬回去
+    scheduled = destination_rate(clearing, cfg, age_minutes, floor_idle, hang_start=start_rate)
+    absolute = absolute_min_daily_rate(cfg)
+    step = rate_step_pct(cfg)
+    baseline = current_rate if current_rate is not None else start_rate
+    # 单次重挂最多降 rate_step_pct;若年龄跳过了多档,下一轮再降
+    if baseline is not None and step > 0 and scheduled + 1e-12 < baseline - step:
+        scheduled = baseline - step
+    return max(scheduled, absolute if absolute > 0 else float(cfg.get("min_daily_rate_pct", 0.0)))
+
 
 def should_close_unused_loan(used: bool, rate_pct: float, floor_pct: float) -> bool:
     """只有未使用且利率低于下限的贷款才收回;已使用(credits)一律不动。"""
     if used:
         return False
     return float(rate_pct) + 1e-9 < float(floor_pct)
-

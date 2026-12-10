@@ -1,5 +1,5 @@
 {
-  "_說明": "所有利率单位都是「每日利率 %」。0.02 = 0.02%/日,约年化 7.3%。默认挂单目标是 preferred_daily_rate_pct(当前 0.030%/日,毛年化约 10.95%,扣除 Bitfinex 15% 费用后到手约 9.31%),只挂 7 天,不会为了追 7 天期最高 bid 或 1 小时成交高点而挂到 0.0367/0.0369。若现时 7 天期最佳放贷 bid(减 bid_undercut_daily_pct)低于 0.030,则改挂在该 bid 上,避免挂在簿上方没人买;忽略廉价借款残留(0.010/0.012 等)以及无量高尾。min_daily_rate_pct=0.0247 是硬下限,即用户规则「年化最低 9%」(0.09/365≈0.0247%/日,毛年化约 9.02%,扣除 Bitfinex 15% 费用后到手约 7.66%)。除非 24 小时后也没人来买:挂单背后的资金连续挂着 floor_hold_minutes(默认 1440 分钟 = 24 小时)仍未成交,才允许低于 0.0247 跟随现时 bid/清算价抢成交;未满 24 小时绝不挂到 0.0247 以下。2026-12-08 曾把下限降到 0.013 去抢成交,结果约 4.2 万 UST 被锁进约 0.0133%/日(约年化 4.85%)的 7 天贷款,已恢复收益率下限。挂单在下限 0.0247 与偏好价 0.030 之间跟随现时 bid/清算价;市场低于 0.0247 时,24 小时内宁可挂单闲置。新单挂在 clamp(清算价, 下限, 偏好价):不超过偏好、不低于下限、也不高于现时最佳 bid。既有挂单若高于偏好价或高于现时最佳 bid,下一轮立刻降到目标,不再空等 decay_minutes;已按 0.030 挂出仍未成交时,才按 decay_minutes 线性向下限靠拢,24 小时内不会掉到下限以下;满 24 小时(floor_hold_minutes)仍未成交,才可继续降到下限以下跟市。未使用(used=false)且利率低于下限的贷款会收回,再按 7 天重挂;已使用的贷款不动。天期硬性上限仍是 7 天,不会改挂 14 天。成交接口失败时不改用订单簿砸挂单。默认只挂 7 天(fast_fill_share=0,switch_to_short_after_minutes=0);天期硬性上限 7 天(程序写死,max_period_days 设更大也会被压回),2 天期市场的单只有利率达「近一周尖峰」(spike_percentile 分位)才锁满上限天期。",
+  "_說明": "所有利率单位都是「每日利率 %」。最高/起始挂价跟随公开 ticker FRR:GET /v2/ticker/fUST 第一项为 FRR(小数日利率),日利率%=FRR×100(例 0.0003335→0.03335%/日→年化约 12.17%),且不低于 min_daily_rate_pct。preferred_daily_rate_pct 仅作 FRR 取不到时的后备。卖不出去时每 rate_step_minutes(120=2 小时)降 rate_step_pct(0.001) 一档,降到 min_daily_rate_pct=0.026 停住;已在 0.026 且超过 floor_hold_minutes(1440=24 小时,从到达 0.026 起算)仍未成交,再降一档到absolute_min_daily_rate_pct=0.025;绝不低于 0.025,不会再出现 0.013。单笔约 max_offer_size=500(num_ladder_steps=1);天期 30 天。UST 启用,USD 关闭。已使用的贷款不动。",
   "paused": false,
   "loop_interval_seconds": 60,
   "publish_every_minutes": 2,
@@ -7,56 +7,60 @@
     "USD": {
       "enabled": false,
       "min_offer_size": 150,
-      "max_offer_size": 5000,
-      "num_ladder_steps": 4,
+      "max_offer_size": 500,
+      "num_ladder_steps": 1,
       "rung_spread_percentile": 5,
       "fast_fill_share": 0,
       "switch_to_short_after_minutes": 0,
       "markets": [
-        2,
-        7
+        30
       ],
       "band_hours": 1,
       "start_percentile": 90,
       "floor_percentile": 40,
       "decay_minutes": 90,
+      "rate_step_pct": 0.001,
+      "rate_step_minutes": 120,
       "reprice_tolerance_pct": 0.5,
-      "min_daily_rate_pct": 0.0247,
+      "min_daily_rate_pct": 0.026,
+      "absolute_min_daily_rate_pct": 0.025,
       "floor_hold_minutes": 1440,
-      "max_period_days": 7,
+      "max_period_days": 30,
       "spike_percentile": 90,
       "spike_lookback_hours": 168,
       "consolidate_dust": true,
       "reserve_amount": 0,
       "max_lend_amount": 0,
-      "preferred_daily_rate_pct": 0.030
+      "preferred_daily_rate_pct": 0.026
     },
     "UST": {
       "enabled": true,
       "min_offer_size": 150,
-      "max_offer_size": 5000,
-      "num_ladder_steps": 4,
+      "max_offer_size": 500,
+      "num_ladder_steps": 1,
       "rung_spread_percentile": 5,
       "fast_fill_share": 0,
       "switch_to_short_after_minutes": 0,
       "markets": [
-        2,
-        7
+        30
       ],
       "band_hours": 1,
       "start_percentile": 90,
       "floor_percentile": 40,
       "decay_minutes": 90,
+      "rate_step_pct": 0.001,
+      "rate_step_minutes": 120,
       "reprice_tolerance_pct": 0.5,
-      "min_daily_rate_pct": 0.0247,
+      "min_daily_rate_pct": 0.026,
+      "absolute_min_daily_rate_pct": 0.025,
       "floor_hold_minutes": 1440,
-      "max_period_days": 7,
+      "max_period_days": 30,
       "spike_percentile": 90,
       "spike_lookback_hours": 168,
       "consolidate_dust": true,
       "reserve_amount": 0,
       "max_lend_amount": 0,
-      "preferred_daily_rate_pct": 0.030
+      "preferred_daily_rate_pct": 0.026
     }
   }
 }
