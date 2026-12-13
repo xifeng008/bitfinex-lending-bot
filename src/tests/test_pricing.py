@@ -37,12 +37,26 @@ def test_period_never_exceeds_max_period_days():
     assert pick_period(0.05, market=30, spike_rate_pct=0.03, cfg=cfg) == 30
 
 
-def test_pick_period_spike_lock_only_when_rate_hits_threshold():
-    assert pick_period(0.02, market=2, spike_rate_pct=0.03, cfg=CFG) == 2
-    assert pick_period(0.03, market=2, spike_rate_pct=0.03, cfg=CFG) == 30  # 尖峰锁到上限
-    assert pick_period(0.02, market=30, spike_rate_pct=0.03, cfg=CFG) == 30
-    assert pick_period(0.09, market=2, spike_rate_pct=0.0, cfg=CFG) == 2  # 无门槛就不锁
-    assert pick_period(0.09, market=2, spike_rate_pct=0.03, cfg=dict(CFG, max_period_days=5)) == 5
+def test_pick_period_follows_rate_bands():
+    # 用户规则:>=0.03 → 30 天;0.024~0.03(不含 0.03)→ 7 天;<0.024 → 2 天
+    assert pick_period(0.05, market=2, spike_rate_pct=0.03, cfg=CFG) == 30
+    assert pick_period(0.03, market=2, spike_rate_pct=0.0, cfg=CFG) == 30   # 边界 0.03
+    assert pick_period(0.0299, market=30, spike_rate_pct=0.03, cfg=CFG) == 7
+    assert pick_period(0.026, market=30, spike_rate_pct=0.03, cfg=CFG) == 7
+    assert pick_period(0.025, market=30, spike_rate_pct=0.03, cfg=CFG) == 7
+    assert pick_period(0.024, market=30, spike_rate_pct=0.03, cfg=CFG) == 7  # 边界 0.024
+    assert pick_period(0.0239, market=30, spike_rate_pct=0.03, cfg=CFG) == 2  # 略低于 0.024
+    assert pick_period(0.02, market=30, spike_rate_pct=0.03, cfg=CFG) == 2
+    # 市场与尖峰门槛不再决定天期
+    for m in (2, 7, 30):
+        assert pick_period(0.028, market=m, spike_rate_pct=0.0, cfg=CFG) == 7
+        assert pick_period(0.028, market=m, spike_rate_pct=0.01, cfg=CFG) == 7
+    # 浮点误差不跨档
+    assert pick_period(0.03 - 1e-12, market=30, spike_rate_pct=0, cfg=CFG) == 30
+    assert pick_period(0.024 - 1e-12, market=30, spike_rate_pct=0, cfg=CFG) == 7
+    # clamp_period 不会把 7/2 压回 30,上限仍生效
+    assert clamp_period(7) == 7 and clamp_period(2) == 2
+    assert pick_period(0.05, market=2, spike_rate_pct=0.03, cfg=dict(CFG, max_period_days=5)) == 5
 
 
 def test_percentile_and_grouping():
@@ -140,7 +154,7 @@ def test_plan_picks_better_market_and_falls_back():
     plan = plan_new_offers(623, {2: bands[2], 7: []}, spike_rate_pct=0.05, cfg=CFG)
     assert all(market == 2 and period == 2 for _, _, period, market in plan)
     plan = plan_new_offers(623, {2: bands[2], 7: []}, spike_rate_pct=0.015, cfg=CFG)
-    assert all(period == 30 for _, _, period, _ in plan)  # 尖峰锁到 MAX_PERIOD_DAYS
+    assert all(period == 2 for _, _, period, _ in plan)  # 利率 < 0.024 → 2 天,尖峰不再锁天期
     assert plan_new_offers(623, {2: [], 7: []}, 0, CFG) == []
     assert plan_new_offers(100, bands, 0, CFG) == []
 
@@ -553,3 +567,17 @@ def test_floor_hold_disabled_when_zero():
     cfg = dict(STEP, floor_hold_minutes=0)
     t = offer_target(0.026, 5000, 0.0133, cfg, current_rate=0.026, floor_idle_minutes=5000)
     assert abs(t - 0.026) < 1e-12
+
+
+def test_plan_new_offers_period_follows_submitted_rate_bands():
+    """新单天期跟随实际挂出的利率(FRR 阶梯)。"""
+    base = dict(STEP, switch_to_short_after_minutes=0)
+    for rate, want in [(0.03335, 30), (0.03, 30), (0.029, 7), (0.026, 7),
+                       (0.025, 7), (0.024, 7), (0.0239, 2), (0.02, 2)]:
+        cfg = dict(base, preferred_daily_rate_pct=rate, min_daily_rate_pct=0.0,
+                   absolute_min_daily_rate_pct=0.0)
+        plan = plan_new_offers(2000, {30: [0.013]}, 0.05, cfg, clearing_by_market={30: 0.013})
+        assert plan, rate
+        for _, r, period, _ in plan:
+            assert abs(r - rate) < 1e-12, (rate, r)
+            assert period == want, (rate, r, period)

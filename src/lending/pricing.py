@@ -97,20 +97,30 @@ def split_amount(available: float, cfg: dict) -> list[float]:
     return [chunk] * n if chunk >= min_size else []
 
 
-def pick_period(rate_pct: float, market: int, spike_rate_pct: float, cfg: dict) -> int:
-    """天期:定价市场天期 > 最短天期时沿用该市场(封顶 max_period_days);
+# 用户规则(2026-12-13):天期按挂单自己的日利率%分档
+PERIOD_BAND_LONG_PCT = 0.03    # >= 0.03%/日 → 30 天
+PERIOD_BAND_MID_PCT = 0.024   # 0.024 ~ 0.03%/日(不含 0.03)→ 7 天;低于 0.024 → 2 天
+_BAND_EPS = 1e-9              # 浮点误差容忍,避免 0.0299999999 被判到下一档
 
-    最短天期市场的单,只有利率高到「近一周尖峰」才锁满上限。
-    """
-    max_days = clamp_period(cfg.get("max_period_days", MAX_PERIOD_DAYS))
-    market_days = clamp_period(market)
-    if market_days >= max_days:
-        return max_days
-    if market_days > MIN_PERIOD_DAYS:
-        return market_days
-    if spike_rate_pct > 0 and rate_pct >= spike_rate_pct:
-        return max_days
+
+def period_for_rate(rate_pct: float) -> int:
+    """按挂单自身日利率%(每日)决定天期:>=0.03 → 30;>=0.024 → 7;否则 2。"""
+    rate = float(rate_pct)
+    if rate >= PERIOD_BAND_LONG_PCT - _BAND_EPS:
+        return MAX_PERIOD_DAYS
+    if rate >= PERIOD_BAND_MID_PCT - _BAND_EPS:
+        return 7
     return MIN_PERIOD_DAYS
+
+
+def pick_period(rate_pct: float, market: int, spike_rate_pct: float, cfg: dict) -> int:
+    """天期按挂单自己的日利率分档(period_for_rate),再封顶在 max_period_days。
+
+    market / spike_rate_pct 保留以兼容既有调用,不再决定天期。
+    """
+    days = period_for_rate(rate_pct)
+    max_days = clamp_period(cfg.get("max_period_days", MAX_PERIOD_DAYS))
+    return clamp_period(min(days, max_days))
 
 
 def short_market(bands: dict[int, list[float]]) -> int | None:
