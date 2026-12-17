@@ -225,27 +225,40 @@ def test_remember_bands_keeps_last_good_snapshot():
 
 
 def test_should_consolidate_dust_rate_limit_and_age_gate():
-    """零头并单:不足最小额才考虑;默认至少隔 45 分钟,避免每分钟撤单丢排队。"""
-    from lending.bot import dust_interval_seconds, should_consolidate_dust
+    """零头并单:须达 min_dust(默认 5)且不足最小额;默认至少隔 45 分钟。"""
+    from lending.bot import (
+        dust_interval_seconds,
+        min_dust_consolidate_size,
+        should_consolidate_dust,
+    )
 
     assert dust_interval_seconds({}) == 45 * 60
     assert dust_interval_seconds({"consolidate_dust_minutes": 30}) == 30 * 60
     assert dust_interval_seconds({"consolidate_dust_minutes": 0}) == 0
+    assert min_dust_consolidate_size({}) == 5.0
+    assert min_dust_consolidate_size({"min_dust_consolidate_size": 8}) == 8.0
 
     now = 1_000_000.0
-    # 正常触发:有零头、有挂单、已过间隔
-    assert should_consolidate_dust(0.01, 150, True, True, now - 45 * 60, now, 45 * 60) is True
+    # 正常触发:有够门槛的零头、有挂单、已过间隔(默认 min_dust=5)
+    assert should_consolidate_dust(9.5, 150, True, True, now - 45 * 60, now, 45 * 60) is True
+    # 取整残留 < 5 → 永不并(这就是实盘 0.0023/0.01 打回 FRR 的根因)
+    assert should_consolidate_dust(0.0023, 150, True, True, now - 45 * 60, now, 45 * 60) is False
+    assert should_consolidate_dust(0.01, 150, True, True, now - 45 * 60, now, 45 * 60) is False
+    assert should_consolidate_dust(4.99, 150, True, True, now - 45 * 60, now, 45 * 60) is False
+    # 刚好 5 → 可并
+    assert should_consolidate_dust(5.0, 150, True, True, now - 45 * 60, now, 45 * 60) is True
     # 间隔未到 → 不撤
-    assert should_consolidate_dust(0.01, 150, True, True, now - 10 * 60, now, 45 * 60) is False
+    assert should_consolidate_dust(9.5, 150, True, True, now - 10 * 60, now, 45 * 60) is False
     # 尚未启动计时(last_ts=0) → 不撤(由呼叫端先写入 LAST_DUST_AT)
-    assert should_consolidate_dust(0.01, 150, True, True, 0.0, now, 45 * 60) is False
+    assert should_consolidate_dust(9.5, 150, True, True, 0.0, now, 45 * 60) is False
     # 可用余额已够最小额 → 不并
     assert should_consolidate_dust(200, 150, True, True, now - 45 * 60, now, 45 * 60) is False
     # 无挂单 / 关闭 → 不并
-    assert should_consolidate_dust(0.01, 150, False, True, now - 45 * 60, now, 45 * 60) is False
-    assert should_consolidate_dust(0.01, 150, True, False, now - 45 * 60, now, 45 * 60) is False
-    # interval<=0 保持旧的「每轮都并」行为
-    assert should_consolidate_dust(0.01, 150, True, True, now - 1, now, 0) is True
+    assert should_consolidate_dust(9.5, 150, False, True, now - 45 * 60, now, 45 * 60) is False
+    assert should_consolidate_dust(9.5, 150, True, False, now - 45 * 60, now, 45 * 60) is False
+    # interval<=0 保持旧的「每轮都并」行为(但仍须 >= min_dust)
+    assert should_consolidate_dust(9.5, 150, True, True, now - 1, now, 0) is True
+    assert should_consolidate_dust(0.01, 150, True, True, now - 1, now, 0) is False
 
 
 # ---- 清算价算法(有量成交 + 订单簿,0.03 下限,衰减不砍到底) ----
