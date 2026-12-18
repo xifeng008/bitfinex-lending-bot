@@ -114,7 +114,33 @@ function setView(name) {
   document.querySelectorAll(".nav button").forEach(btn => btn.classList.toggle("on", btn.dataset.view === name));
   if (name === "settings" && sessionStorage.getItem("cfgUnlocked") === "1") revealSettings();
   if (name === "overview" && chart) setTimeout(() => { try { chart.resize(); } catch (_) {} }, 0);
+  syncDesktopNav();
 }
+
+// PC 端(>=960px):把底部 Tab 导航移进顶栏,作为分段标签;手机端放回 body 末尾保持底部固定栏。
+const desktopNavMq = window.matchMedia("(min-width: 960px)");
+function syncDesktopNav() {
+  const nav = document.querySelector(".nav");
+  const topMain = document.querySelector(".top-main");
+  if (!nav || !topMain) return;
+  if (desktopNavMq.matches) {
+    if (nav.parentElement !== topMain) topMain.insertBefore(nav, topMain.querySelector(".tools"));
+  } else if (nav.parentElement !== document.body) {
+    document.body.appendChild(nav);
+  }
+}
+// 宽屏下明细页默认展开各折叠区,充分利用横向空间;手机端保持默认收起。
+function applyDesktopDetailDefaults() {
+  if (!desktopNavMq.matches) return;
+  for (const id of ["lentFold", "lentTableFold", "offerFold", "runsFold"]) {
+    const el = document.getElementById(id);
+    if (el) el.open = true;
+  }
+}
+if (desktopNavMq.addEventListener) desktopNavMq.addEventListener("change", syncDesktopNav);
+else if (desktopNavMq.addListener) desktopNavMq.addListener(syncDesktopNav);
+syncDesktopNav();
+applyDesktopDetailDefaults();
 
 async function refresh(fromButton) {
   const err = document.getElementById("error");

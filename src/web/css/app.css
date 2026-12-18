@@ -506,3 +506,129 @@
     color: var(--muted); font-size: 11px; text-align: center;
   }
   @media (min-width: 900px) { footer { max-width: 980px; } }
+
+/* ==========================================================
+   PC / 桌面端适配 (>= 960px)
+   手机端 (< 960px) 样式保持原样,以下规则只在宽屏生效。
+   ========================================================== */
+@media (min-width: 960px) {
+  :root { --desk-max: 1320px; --desk-pad: 28px; }
+  body { padding-bottom: 32px; }
+
+  /* 顶栏内容与 main / footer 对齐 */
+  .top { padding: 14px 0 12px; }
+  .top-main, .status-line {
+    max-width: var(--desk-max); margin-left: auto; margin-right: auto;
+    padding-left: var(--desk-pad); padding-right: var(--desk-pad);
+  }
+  .top-main {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    align-items: center; gap: 20px;
+  }
+  .brand { justify-self: start; }
+  .tools { justify-self: end; }
+  .brand .mark { width: 38px; height: 38px; border-radius: 13px; font-size: 18px; }
+  .brand h1 { font-size: 18px; }
+  .brand p { font-size: 12px; }
+  .status-line { margin-top: 8px; }
+
+  /* 导航:顶栏内的分段胶囊标签 */
+  .nav {
+    position: static; justify-self: center;
+    height: auto; padding: 4px; gap: 4px;
+    display: inline-grid; grid-template-columns: repeat(3, auto);
+    background: rgba(18, 26, 21, 0.9);
+    border: 1px solid var(--line); border-radius: 999px;
+    backdrop-filter: none; -webkit-backdrop-filter: none;
+  }
+  .nav button {
+    flex-direction: row; gap: 7px;
+    padding: 8px 18px; border-radius: 999px;
+    font-size: 14px; font-weight: 700; line-height: 1;
+    transition: background .15s ease, color .15s ease;
+  }
+  .nav button:hover { color: var(--text); background: rgba(255,255,255,.04); }
+  .nav button .ico {
+    width: auto; height: auto; border-radius: 0; font-size: 14px;
+    background: transparent !important; box-shadow: none !important;
+  }
+  .nav button.on {
+    color: #052e16;
+    background: linear-gradient(180deg, #86efac, #4ade80);
+  }
+  .nav button.on:hover { color: #052e16; background: linear-gradient(180deg, #86efac, #4ade80); }
+  .nav button.on .ico { color: #052e16; }
+  .nav button:focus-visible { outline: 2px solid var(--mint); outline-offset: 2px; }
+
+  main { max-width: var(--desk-max); padding: 24px var(--desk-pad) 12px; }
+  footer { max-width: var(--desk-max); padding: 0 var(--desk-pad); margin-top: 18px; font-size: 12px; }
+
+  /* 总览:左栏资金 + KPI,右栏收益面板(更宽) */
+  .desk {
+    display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+    gap: 20px; align-items: start;
+  }
+  .desk > div { min-width: 0; }
+  .hero { padding: 24px 24px 20px; }
+  .balance { font-size: 3.2rem; }
+  .alloc { gap: 10px; }
+  .alloc-row { padding: 10px 12px 9px; }
+  .alloc-row .name { font-size: 12px; }
+  .alloc-row .amt { font-size: 16px; }
+  .alloc-row .meta { font-size: 11px; }
+  .kpis { gap: 12px; margin-top: 16px; }
+  .kpi { padding: 16px 18px 15px; }
+  .kpi .num { font-size: 1.6rem; }
+  .kpi.split .num { font-size: 1.45rem; }
+  .earn-panel { margin-top: 0; padding: 20px 22px; border-radius: 24px; }
+  .panel-h h2 { font-size: 16px; }
+  .earn-cards { gap: 10px; margin-bottom: 16px; }
+  .earn-card { padding: 12px 14px; }
+  .earn-card .lab { font-size: 12px; }
+  .earn-card .val { font-size: 1.2rem; }
+  #chartWrap { height: 320px; }
+  .earn-table th, .earn-table td { padding: 10px 14px; font-size: 13px; }
+
+  /* 明细:左列放贷中 + 逐笔表,右列挂单 + 运行记录 */
+  #view-detail {
+    display: grid;
+    grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr);
+    gap: 16px 20px; align-items: start;
+  }
+  #view-detail > details.raw-toggle {
+    background: rgba(18, 26, 21, 0.55);
+    border: 1px solid var(--line); border-radius: 22px;
+    padding: 4px 18px 16px; min-width: 0;
+  }
+  #lentFold { grid-column: 1; grid-row: 1; }
+  #lentTableFold { grid-column: 1; grid-row: 2; }
+  #offerFold { grid-column: 2; grid-row: 1; }
+  #runsFold { grid-column: 2; grid-row: 2; }
+  #view-detail > details.raw-toggle > summary {
+    font-size: 14px; color: var(--text); padding: 12px 0;
+  }
+  #lentGroups {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px;
+  }
+  #lentGroups > .loan-card, #offerTable > .offer-card { margin-bottom: 0; }
+  #offerTable { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  #lentGroups > .empty, #offerTable > .empty { grid-column: 1 / -1; }
+  #lentTable table { min-width: 0; }
+  #lentTable th, #lentTable td { padding: 10px 12px; font-size: 13px; white-space: nowrap; }
+  details.run summary { font-size: 13px; }
+
+  /* 设置 */
+  #view-settings { max-width: 1120px; margin: 0 auto; }
+  #view-settings > .sec { margin-top: 0; font-size: 13px; }
+  #cfgLock { padding: 18px 22px; gap: 12px; }
+  #cfgPanel .box { padding: 20px 22px; }
+  #cfgPanel .fields { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 32px; }
+  #cfgJson { height: 320px; font-size: 13px; }
+}
+
+@media (min-width: 1280px) {
+  .desk { grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 24px; }
+  #chartWrap { height: 340px; }
+  #view-detail { grid-template-columns: minmax(0, 1.7fr) minmax(0, 1fr); gap: 18px 24px; }
+  #lentGroups { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
