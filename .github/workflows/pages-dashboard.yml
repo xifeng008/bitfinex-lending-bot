@@ -65,7 +65,6 @@ jobs:
         env:
           BFX_API_KEY: ${{ secrets.BFX_API_KEY }}
           BFX_API_SECRET: ${{ secrets.BFX_API_SECRET }}
-          DASHBOARD_PASSWORD: ${{ secrets.DASHBOARD_PASSWORD }}
           # 长跑派发时带上最新一笔执行纪录,与公开站历史合并(走档案以免多行 log 弄坏环境变数)
           INCOMING_RUN_PATH: ${{ github.event_name == 'workflow_dispatch' && inputs.run_json != '' && 'incoming-run.json' || '' }}
         # 不设 BOT_EXIT、也没有 bot_run.log → 只刷新账户快照与 generated_ms,

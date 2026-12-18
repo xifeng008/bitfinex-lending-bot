@@ -219,23 +219,11 @@ Bitfinex 网页里的 Auto-Renew 会用「利率 0（跟随 FRR）」把整笔�
 
 若想连 GitHub Actions 都不跑，到仓库的 Actions → Bitfinex Lending Bot → 右上 `⋯` → Disable workflow；这样看板也会停止更新，通常没必要。
 
-## 从看板修改参数
+## 修改参数
 
-看板有「**参数设置**」区块，可以用表单调整字段（利率字段会即时换算成年化），下方会同步生成新的 `config.json`。流程：
-
-1. 改好字段 → 按「**复制设置**」
-2. 按「**在 GitHub 编辑**」打开
-   [config.json 编辑器](https://github.com/xifeng008/bitfinex-lending-bot/edit/master/config.json)
-3. 全选（Ctrl+A）粘贴 → Commit
-4. 一般在下一轮看板发布后生效；运行记录里可以看到新参数的效果
-
-表单只会改它认得的字段。网页**不会、也不能**直接改仓库。
-
-### 为什么设置不直接从网页存档
-
-如果让网页拿一个 GitHub Token 直接 commit，就必须给 Token `contents: write` 权限，也就能改放贷代码。而机器人代码在 Actions 里带着 `BFX_API_KEY` / `BFX_API_SECRET` 执行。**公开网页上的 Token 一旦泄漏，等于交出放贷账户。**
-
-所以写入权限只走你自己的 GitHub 登录：网页负责把参数算好、生成 JSON，真正的「存档」由你在 GitHub 按下 Commit。
+公开看板已不再提供「参数设置」页和密码解锁。要调整参数，直接在 GitHub 编辑
+[config.json](https://github.com/xifeng008/bitfinex-lending-bot/edit/master/config.json) 并 Commit；
+长跑中的机器人会定期拉取 `master` 上的 `config.json`，运行记录里可以看到新参数的效果。
 
 ---
 
@@ -260,7 +248,6 @@ Bitfinex 网页里的 Auto-Renew 会用「利率 0（跟随 FRR）」把整笔�
 |---|---|
 | `BFX_API_KEY` | API Key |
 | `BFX_API_SECRET` | API Secret |
-| `DASHBOARD_PASSWORD` | 仅用于看板「参数设置」解锁（看板资金页本身不需要密码） |
 
 > 用 PowerShell 管道写入 Secrets 可能在值前面加上看不见的 BOM，导致 API 签名失败。请直接在 GitHub 网页粘贴，或用 Bash。机器人会自动去掉密钥开头的 BOM 与空白。
 
@@ -283,25 +270,11 @@ Bitfinex 网页里的 Auto-Renew 会用「利率 0（跟随 FRR）」把整笔�
 
 网址：<https://xifeng008.github.io/bitfinex-lending-bot/>
 
-每个 Actions 作业会把「账户状态 + 配置 + 运行日志」写入本地 `dashboard/data.json`，并同时写入按 UTC 分钟命名的 `live/YYYYMMDDHHMM.json` 槽位（预写未来几分钟，避免 404 被 CDN 缓存），同步 `src/web` 前端，再通过 GitHub Pages 发布。GitHub Pages 对 `data.json` 固定 `Cache-Control: max-age=600` 且忽略查询串，前端每 15 秒（标签页重新可见时也会）去拉这些分钟槽位，取 `generated_ms` 最新的一份，并显示「数据更新于 …（N 秒/分钟前）GMT+8」；若快照超过约 4 分钟未更新会提示可能已过时。长跑在借贷变化时会派发 Pages 刷新并把最新执行纪录合并进去，避免运行记录停在旧时间戳。请硬刷新一次以加载最新前端（`index.html` 仍可能被缓存约 10 分钟）。
+每个 Actions 作业会把「账户状态 + 运行日志」写入本地 `dashboard/data.json`，并同时写入按 UTC 分钟命名的 `live/YYYYMMDDHHMM.json` 槽位（预写未来几分钟，避免 404 被 CDN 缓存），同步 `src/web` 前端，再通过 GitHub Pages 发布。GitHub Pages 对 `data.json` 固定 `Cache-Control: max-age=600` 且忽略查询串，前端每 15 秒（标签页重新可见时也会）去拉这些分钟槽位，取 `generated_ms` 最新的一份，并显示「数据更新于 …（N 秒/分钟前）GMT+8」；若快照超过约 4 分钟未更新会提示可能已过时。长跑在借贷变化时会派发 Pages 刷新并把最新执行纪录合并进去，避免运行记录停在旧时间戳。请硬刷新一次以加载最新前端（`index.html` 仍可能被缓存约 10 分钟）。
 
-> **这份数据是公开的。** 仓库和 GitHub Pages 都公开，任何人打开网址都能看到钱包余额、每日利息、放贷部位与运行日志，而且可能被搜索引擎索引。这是刻意的选择（看板公开，只有设置区要密码）。旧版曾把明文 `data.json` 提交进仓库，那些内容仍可能留在 git 历史里。
+> **这份数据是公开的。** 仓库和 GitHub Pages 都公开，任何人打开网址都能看到钱包余额、每日利息、放贷部位与运行日志，而且可能被搜索引擎索引。这是刻意的选择（看板公开）。旧版曾把明文 `data.json` 提交进仓库，那些内容仍可能留在 git 历史里。
 
 显示内容包括：钱包总额与分配（放贷中会拆出生息中 / 已提供，以及挂单中 / 闲置）、总收益（已发布账本的累计实领，并标明日期范围）、每日实领折线、明细折叠列表，以及最近若干次机器人运行记录。
-
-## 设置区的密码
-
-「参数设置」要输入密码才会展开。比对方式：
-
-1. workflow 用 Secret `DASHBOARD_PASSWORD` 算出 PBKDF2-HMAC-SHA256（30 万次 + 随机 salt）哈希
-2. 哈希随 `data.json` 一起发布（**密码本身不会出现在任何文件里**）
-3. 网页把你输入的密码用同样参数算一次，比对哈希是否相同
-
-解锁状态记在浏览器的 `sessionStorage`，关闭标签页即失效。
-
-这道锁只是防手滑，不是安全边界：哈希是公开的，密码必须足够长、足够乱；检查只在浏览器端执行，打开开发者工具就能绕过。真正的写入权限仍然只来自你自己的 GitHub 登录。
-
-若本次发布没有带上密码哈希，设置页会提示无法解锁，直到 Secrets 里配置了 `DASHBOARD_PASSWORD` 并成功发布一版 `data.json`。
 
 ## 本机看板
 

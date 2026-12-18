@@ -5,18 +5,12 @@
   - Bitfinex 帐户状态(与本机仪表板相同,重用 dashboard.summary)
   - bot_run.log:这一轮机器人的输出(由 workflow 产生)
   - 既有执行纪录(先读本地 dashboard/data.json,没有则从线上看板抓;保留最近 MAX_RUNS 笔)
-  - config.json:让仪表板的设定页显示机器人实际在跑的参数
-  - DASHBOARD_PASSWORD 的 PBKDF2 杂凑,供设定页比对密码
 
 注意:这份档案是**明文**的,任何人打开 GitHub Pages 都看得到余额与收益。
-这是刻意的选择(看板公开、只有设定区要密码)。若要改回加密,见 README。
+这是刻意的选择(看板公开)。若要改回加密,见 README。
 
-密码杂凑用 PBKDF2-HMAC-SHA256(300k 次)+ 随机 salt。杂凑是公开的,所以
-DASHBOARD_PASSWORD 必须够长够乱(默认产生 20 字符随机字符串),否则会被离线暴力破解。
-而且这道检查只在浏览器端执行,挡不住懂 DevTools 的人 —— 真正的写入权限
-一律来自 GitHub 登入,设定页本身不会、也不能改动 repo。
 
-环境变数:BFX_API_KEY / BFX_API_SECRET / DASHBOARD_PASSWORD / BOT_EXIT / DRY_RUN
+环境变数:BFX_API_KEY / BFX_API_SECRET / BOT_EXIT / DRY_RUN
 可选:PAGES_DATA_URL(线上看板 data.json 地址,用来接续执行纪录)
 可选:BOT_CANCELLED=1 — 作业取消/SIGTERM 时不要把本轮记成失败
 可选:INCOMING_RUN_JSON 或 INCOMING_RUN_PATH — 长跑作业传入的最新执行纪录,与线上看板纪录合并
@@ -25,7 +19,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import base64
 import json
 import shutil
 import os
@@ -33,8 +26,6 @@ import sys
 import time
 
 import requests
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 from lending.bfx import Bitfinex, SCRIPT_DIR, load_dotenv
 from lending.dashboard import summary
@@ -46,20 +37,9 @@ DATA_PATH = DASHBOARD / "data.json"
 LEGACY_ENC = DASHBOARD / "data.enc"
 LOG_PATH = SCRIPT_DIR / "bot_run.log"
 DEFAULT_PAGES_DATA_URL = "https://xifeng008.github.io/bitfinex-lending-bot/data.json"
-PBKDF2_ITERS = 300_000
 MAX_RUNS = 50
 MAX_LOG_CHARS = 8000
 
-
-def password_digest(password: str) -> dict:
-    """给设定页比对用的密码杂凑(salt 每次发布都换新的)。"""
-    salt = os.urandom(16)
-    kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=PBKDF2_ITERS)
-    return {
-        "salt": base64.b64encode(salt).decode(),
-        "iters": PBKDF2_ITERS,
-        "hash": base64.b64encode(kdf.derive(password.encode())).decode(),
-    }
 
 
 def sync_pages_assets() -> None:
@@ -256,7 +236,6 @@ def main() -> int:
         sys.stdout.reconfigure(encoding="utf-8")
     load_dotenv(SCRIPT_DIR / ".env")
 
-    password = os.environ.get("DASHBOARD_PASSWORD", "").strip().lstrip("﻿")
     key = os.environ.get("BFX_API_KEY", "")
     secret = os.environ.get("BFX_API_SECRET", "")
     if not key or not secret:
@@ -301,12 +280,7 @@ def main() -> int:
         "generated_ms": int(time.time() * 1000),
         "currencies": currencies,
         "runs": runs,
-        "config": config,
     }
-    if password:
-        payload["password"] = password_digest(password)
-    else:
-        print("警告: 未设定 DASHBOARD_PASSWORD,设定页将无法解锁")
 
     DASHBOARD.mkdir(exist_ok=True)
     sync_pages_assets()

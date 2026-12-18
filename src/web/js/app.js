@@ -7,9 +7,7 @@ let lastRefreshAt = 0;
 let ageTimer = null;
 const fmt = (n, d = 2) => Number(n).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
 const ts = ms => ms ? new Date(ms).toLocaleString("zh-CN", { timeZone: TZ_SHANGHAI, hour12: false }) : "–";
-const b64d = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
 const esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-const hex = buf => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, "0")).join("");
 const displayCcy = c => (c === "UST" ? "USDT" : c);
 
 function agoLabel(ms) {
@@ -109,10 +107,9 @@ function idleCopy(available) {
 }
 
 function setView(name) {
-  for (const id of ["overview", "detail", "settings"])
+  for (const id of ["overview", "detail"])
     document.getElementById("view-" + id).hidden = id !== name;
   document.querySelectorAll(".nav button").forEach(btn => btn.classList.toggle("on", btn.dataset.view === name));
-  if (name === "settings" && sessionStorage.getItem("cfgUnlocked") === "1") revealSettings();
   if (name === "overview" && chart) setTimeout(() => { try { chart.resize(); } catch (_) {} }, 0);
   syncDesktopNav();
 }
@@ -694,116 +691,9 @@ function render() {
     renderOverview(d, unit);
     renderDetail(d, unit);
   }
-  if (sessionStorage.getItem("cfgUnlocked") === "1") revealSettings();
   renderStatus();
 }
 
-async function passwordOk(pw) {
-  const g = payload && payload.password;
-  if (!g) return false;
-  const km = await crypto.subtle.importKey("raw", new TextEncoder().encode(pw), "PBKDF2", false, ["deriveBits"]);
-  const bits = await crypto.subtle.deriveBits(
-    { name: "PBKDF2", salt: b64d(g.salt), iterations: g.iters, hash: "SHA-256" }, km, 256);
-  return hex(bits) === hex(b64d(g.hash));
-}
-
-async function unlockSettings() {
-  const errEl = document.getElementById("cfgErr");
-  const pw = document.getElementById("cfgPw").value;
-  errEl.textContent = "";
-  if (!payload || !payload.password) {
-    errEl.textContent = "这份数据没有带密码设置 — 请确认 Secret DASHBOARD_PASSWORD 已配置";
-    return;
-  }
-  if (!await passwordOk(pw)) { errEl.textContent = "密码错误"; return; }
-  sessionStorage.setItem("cfgUnlocked", "1");
-  revealSettings();
-}
-
-function revealSettings() {
-  document.getElementById("cfgLock").hidden = true;
-  document.getElementById("cfgPanel").hidden = false;
-  renderSettings(false);
-}
-
-const GLOBAL_FIELDS = [
-  { key: "paused", label: "⏸ 暂停挂单（收回未成交单、不挂新单）", type: "bool" },
-  { key: "loop_interval_seconds", label: "长跑模式每隔几秒检查一次", min: 15, step: 15 },
-  { key: "publish_every_minutes", label: "看板每隔几分钟发布一次", min: 2, step: 1 },
-];
-const CCY_FIELDS = [
-  { key: "enabled", label: "启用此币种", type: "bool" },
-  { key: "max_lend_amount", label: "最大放贷总额（0 = 不限）", min: 0, step: 100 },
-  { key: "reserve_amount", label: "保留不放贷的金额", min: 0, step: 50 },
-  { key: "min_daily_rate_pct", label: "利率地板", type: "rate", min: 0, step: 0.001 },
-  { key: "max_period_days", label: "挂单天期上限（程序硬性 ≤ 7）", min: 2, max: 7, step: 1 },
-  { key: "band_hours", label: "成交带回看几小时", min: 1, max: 48, step: 1 },
-  { key: "start_percentile", label: "新挂单起始分位", min: 0, max: 99, step: 5 },
-  { key: "floor_percentile", label: "递减到的最低分位", min: 0, max: 99, step: 5 },
-  { key: "decay_minutes", label: "几分钟降到最低分位", min: 0, step: 30 },
-  { key: "reprice_tolerance_pct", label: "偏高超过几 % 才重挂", min: 0, step: 1 },
-  { key: "spike_percentile", label: "尖峰锁仓分位（100 = 不锁）", min: 50, max: 100, step: 1 },
-  { key: "spike_lookback_hours", label: "尖峰回看小时数", min: 24, step: 24 },
-  { key: "num_ladder_steps", label: "拆成几笔", min: 1, max: 20, step: 1 },
-  { key: "rung_spread_percentile", label: "每笔分位间距", min: 0, max: 20, step: 1 },
-  { key: "min_offer_size", label: "单笔最小金额", min: 150, step: 10 },
-  { key: "max_offer_size", label: "单笔最大金额", min: 150, step: 500 },
-];
-
-function fieldHtml(f, path, value) {
-  const id = "f_" + path.replace(/\W/g, "_");
-  if (f.type === "bool")
-    return `<div class="field"><label for="${id}">${f.label}</label>
-      <input type="checkbox" id="${id}" data-path="${path}" ${value ? "checked" : ""}></div>`;
-  const attrs = [`min="${f.min ?? 0}"`, `step="${f.step ?? 1}"`, f.max != null ? `max="${f.max}"` : ""].join(" ");
-  const apr = f.type === "rate" ? `<span class="apr" id="${id}_apr"></span>` : "";
-  return `<div class="field"><label for="${id}">${f.label}</label>
-    <input type="number" id="${id}" data-path="${path}" data-rate="${f.type === "rate" ? 1 : 0}"
-           value="${value ?? 0}" ${attrs}>${apr}</div>`;
-}
-
-function renderSettings(reset) {
-  const cfg = payload && payload.config;
-  const host = document.getElementById("cfgForm");
-  if (!cfg) { host.innerHTML = '<div class="empty">这份数据还没带设置 — 等机器人下一轮跑完就会出现</div>'; return; }
-  if (host.dataset.built && !reset) return;
-  host.dataset.built = "1";
-  let html = '<div class="box"><h3>全局</h3><div class="fields">' +
-    GLOBAL_FIELDS.map(f => fieldHtml(f, f.key, cfg[f.key])).join("") + "</div></div>";
-  for (const [ccy, c] of Object.entries(cfg.currencies || {}))
-    html += `<div class="box"><h3>${esc(displayCcy(ccy))} <span style="color:var(--muted);font-weight:500;font-size:12px">(${esc(ccy)})</span></h3><div class="fields">` +
-      CCY_FIELDS.map(f => fieldHtml(f, `currencies.${ccy}.${f.key}`, c[f.key])).join("") + "</div></div>";
-  host.innerHTML = html;
-  host.querySelectorAll("input").forEach(el => el.addEventListener("input", buildCfg));
-  buildCfg();
-}
-
-function buildCfg() {
-  const cfg = JSON.parse(JSON.stringify(payload.config));
-  document.querySelectorAll("#cfgForm input").forEach(el => {
-    const keys = el.dataset.path.split(".");
-    let o = cfg;
-    for (let i = 0; i < keys.length - 1; i++) o = o[keys[i]];
-    const last = keys[keys.length - 1];
-    if (el.type === "checkbox") { o[last] = el.checked; return; }
-    const v = Number(el.value);
-    o[last] = Number.isFinite(v) ? v : o[last];
-    if (el.dataset.rate === "1") {
-      const tag = document.getElementById(el.id + "_apr");
-      if (tag) tag.textContent = (v * 365).toFixed(1) + "%";
-    }
-  });
-  document.getElementById("cfgJson").value = JSON.stringify(cfg, null, 2);
-}
-
-function copyCfg() {
-  const ta = document.getElementById("cfgJson");
-  navigator.clipboard.writeText(ta.value).then(
-    () => alert("设置已复制！\n点「在 GitHub 编辑」，在编辑器中全选(Ctrl+A)粘贴，然后 Commit。"),
-    () => { ta.removeAttribute("readonly"); ta.select(); alert("请手动复制上方内容"); });
-}
-
-document.getElementById("cfgPw").addEventListener("keydown", e => { if (e.key === "Enter") unlockSettings(); });
 function maybeRefresh() {
   if (Date.now() - lastRefreshAt < 2000) return;
   refresh();
@@ -819,7 +709,7 @@ window.addEventListener("focus", maybeRefresh);
 (function applyViewQuery() {
   const q = new URLSearchParams(location.search);
   const v = q.get("view");
-  if (v === "detail" || v === "settings") setView(v);
+  if (v === "detail") setView(v);
   if (q.get("expand") === "1") {
     const openFirst = () => {
       const fold = document.getElementById("lentFold");

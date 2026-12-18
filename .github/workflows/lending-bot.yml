@@ -49,7 +49,6 @@ jobs:
         env:
           BFX_API_KEY: ${{ secrets.BFX_API_KEY }}
           BFX_API_SECRET: ${{ secrets.BFX_API_SECRET }}
-          DASHBOARD_PASSWORD: ${{ secrets.DASHBOARD_PASSWORD }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
           # 排程觸發:長跑 340 分鐘(留餘裕給安裝與最後發佈);手動觸發:依輸入
           LOOP_MINUTES: ${{ github.event_name == 'schedule' && '340' || inputs.loop_minutes }}
@@ -79,7 +78,6 @@ jobs:
         env:
           BFX_API_KEY: ${{ secrets.BFX_API_KEY }}
           BFX_API_SECRET: ${{ secrets.BFX_API_SECRET }}
-          DASHBOARD_PASSWORD: ${{ secrets.DASHBOARD_PASSWORD }}
           BOT_EXIT: ${{ steps.bot.outputs.exit_code || '1' }}
           # 作业被取消 / SIGTERM 时不要把这一轮记成「最近失败」
           BOT_CANCELLED: ${{ steps.cancel_flag.outputs.cancelled }}
