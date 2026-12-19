@@ -1,298 +1,210 @@
 # Bitfinex 绿叶放贷机器人 🍃
 
-自动化 Bitfinex funding（放贷）挂单，部署在 GitHub Actions 上长期运行。
-每个工作长跑约 340 分钟（约 5.7 小时），期间每 60 秒按市场实际成交价检查并调整挂单。
+自动在 Bitfinex funding（放贷）市场挂单的机器人，部署在 GitHub Actions 上 24 小时运行。每个长跑作业约 340 分钟（约 5.7 小时），期间每 60 秒检查一次市场和挂单，作业结束时自动排队下一轮长跑。
 
-**本仓库当前只启用 USDT**（API 币种代码为 `UST`），USD 已关闭。
+**当前只启用 USDT**（API 币种代码 `UST`），USD 已关闭（`enabled: false`）。
 
-公开看板：<https://xifeng008.github.io/bitfinex-lending-bot/>
+**公开只读看板**：<https://xifeng008.github.io/bitfinex-lending-bot/>
 
-**流动性红线：任何挂单天期都不超过 7 天**（程序写死，配置里设更大也会被压回）。在这个前提下追求更高年化。
+机器人只会提交、撤销放贷挂单，以及尝试收回利率低于下限的「未使用」贷款（`auth/w/funding/offer/submit`、`auth/w/funding/offer/cancel`、`auth/w/funding/close`）。**不会提现、转账，也不会做现货交易。** 已被借走、正在生息的贷款不会被改动。
 
-机器人只会调用放贷挂单与撤单接口（`auth/w/funding/offer/submit`、`auth/w/funding/offer/cancel`），**不会**提现、转账或做现货交易。请给 API 密钥同样收紧权限。
+---
 
+## 公开看板
 
-## 代码结构
+地址：<https://xifeng008.github.io/bitfinex-lending-bot/>
 
-应用代码都在 `src/` 里，按职责分成四个子目录：生产包、测试、工具、前端源。根目录只放说明、配置、依赖声明和 GitHub Actions 工作流。公开看板由 Actions 构建并部署到 GitHub Pages，**构建产物不进仓库**。
+- **已适配 PC 与移动端**：屏幕宽度 ≥ 960px 时，导航「总览 / 明细」位于顶部栏，版心按 1320px 居中，明细页左右双栏展示；窄屏时保持底部 Tab 栏和单列排版。
+- **只有两个视图**：
+  - **总览**：资金钱包总额与分配（放贷中 / 挂单中 / 闲置）、在贷年化、窗口实领、总收益与账面收益、收益详情（按时间范围切换、每日实领图表与表格、下载 CSV）。
+  - **明细**：放贷中、逐笔明细表、挂单等待成交、运行记录。
+- **没有前端设置页，也没有密码校验**：页面只能查看，不能修改任何参数。要调整策略请直接修改仓库里的 `config.json`（见「配置说明」）。
+- **刷新机制**：前端每 15 秒读取一次按 UTC 分钟命名的 `live/YYYYMMDDHHMM.json` 快照，绕开 `data.json` 约 10 分钟的 CDN 缓存；切回标签页或点「刷新」也会立即拉取。页面显示「数据更新于 …（N 秒/分钟前）GMT+8」，快照超过约 4 分钟未更新时提示「数据可能已过时」。
+- **公开数据**：仓库和看板都是公开的，任何人都看得到钱包余额、收益、放贷仓位和运行日志。导出的 `data.json` 只包含 `generated_ms`、`currencies`、`runs` 三个字段，不含 API 密钥或配置。
 
-本机推荐在仓库根目录设置 `PYTHONPATH=src`（或先 `pip install -e .`），再用 `python -m` 启动：
+---
 
-```
-PYTHONPATH=src python -m lending.bot         # 放贷机器人
-PYTHONPATH=src python -m lending.publish     # 把账户数据与前端写进本地 dashboard/
-PYTHONPATH=src python -m lending.dashboard   # 本机只读看板（http://localhost:8899）
-```
+## 放贷策略
 
-GitHub Actions 同样用 `PYTHONPATH=src python -m lending.bot` / `python -m lending.publish` 启动，再用 `upload-pages-artifact` + `deploy-pages` 发布。放贷长跑与看板刷新拆成两个工作流：`lending-bot` 负责 24/7 挂单（长跑中若挂单或在贷变化会立刻请求刷新公开站，结束时也会再发一次 Pages），`pages-dashboard` 可并行跑，按日程兜底刷新公开站的 `data.json`。
+所有利率单位都是**日利率 %**，例如 0.026 = 0.026%/日 ≈ 年化 9.49%。
+
+### 每轮流程
+
+长跑模式下每 60 秒执行一轮，单次模式只执行一轮：
+
+1. **读取牌价 FRR**：从公开接口 `GET /v2/ticker/fUST` 取第一项 FRR，换算成日利率%（FRR × 100），作为本轮新挂单的起始价，且不低于 `min_daily_rate_pct`。FRR 取不到时，退回 `config.json` 里的 `preferred_daily_rate_pct`，再不行就用下限。
+2. **检查未使用贷款**：利率低于 `min_daily_rate_pct` 的未使用贷款（已被撮合但借款方尚未取用）会尝试收回并重挂；已被借走生息的贷款（credits）不动。交易所拒绝收回时，这笔贷款 6 小时内不再重试。
+3. **调整已有挂单**：按挂单年龄计算阶梯目标价。当前利率比目标价高出超过 `reprice_tolerance_pct`（0.5%）时撤单重挂，新单继承原单的年龄、起始价和到达下限的时间。
+4. **处理零头**：可用余额在 `min_dust_consolidate_size` 与 `min_offer_size` 之间、且有未成交挂单时，撤回最新一笔挂单，把零头并进去重挂。
+5. **挂出新资金**：可用余额减去 `reserve_amount`，若设置了 `max_lend_amount` 还会受总上限约束；然后按约 500 UST 一笔拆分挂出。
+
+### 利率：以 FRR 起挂，按时间阶梯降价
+
+| 阶段 | 规则 |
+|---|---|
+| 起始 | 新挂单挂在当前牌价 FRR（不低于 0.026%/日） |
+| 阶梯降价 | 卖不出去时，每 `rate_step_minutes` = 120 分钟（2 小时）降 `rate_step_pct` = 0.001%/日 一档；每次撤单重挂最多降一档 |
+| 正常下限 | 降到 `min_daily_rate_pct` = 0.026%/日 后停住，不会越过 |
+| 绝对下限 | 在 0.026%/日 上挂满 `floor_hold_minutes` = 1440 分钟（24 小时，从到达 0.026 时开始计时）仍未成交，再降一档到 `absolute_min_daily_rate_pct` = 0.025%/日；**绝不低于 0.025%/日** |
+
+已有挂单的阶梯从它自己出生时的起始价往下算，不会因为之后 FRR 波动被整体抬回去。只有利率确实被向上调整时，才会重置起始价和计时。
+
+### 天期：按挂单自身日利率分档
+
+| 挂单日利率 | 天期 |
+|---|---|
+| ≥ 0.03%/日 | 30 天 |
+| 0.024%/日 ≤ 利率 < 0.03%/日 | 7 天 |
+| < 0.024%/日 | 2 天 |
+
+程序硬性把天期限制在 2～30 天之间（`MIN_PERIOD_DAYS = 2`、`MAX_PERIOD_DAYS = 30`），`max_period_days` 设得更大也会被压回 30。
+
+### 金额：每笔约 500 UST
+
+`num_ladder_steps = 1` 时按 `max_offer_size = 500` 拆分：笔数 = ⌈可挂资金 ÷ 500⌉，再保证每笔不低于 `min_offer_size = 150`。金额一律向下取整到 0.01。例如 1,200 UST 拆成 3 笔 400，700 UST 拆成 2 笔 350。
+
+### 零头并单与重启
+
+- **并单门槛**：`min_dust_consolidate_size = 5.0`。可用余额低于 5 UST 的取整残留不会触发撤单，避免把已经降价的挂单打回 FRR。
+- **并单间隔**：同一币种两次并单至少间隔 `consolidate_dust_minutes`（未配置时默认 45 分钟）。进程刚启动、第一次看到零头时只开始计时，本轮不撤单。
+- **保留降价进度**：并单重挂时，合并后的挂单沿用被撤挂单当时的利率、年龄、起始价和到达下限的时间，不会跳回 FRR。
+- **跨长跑续上计时**：长跑作业切换进程后，机器人用交易所记录的挂单创建时间恢复年龄和到达下限的时间，2 小时降价和 24 小时下限计时不会被清零。
+
+### 已成交贷款
+
+已被借走、正在生息的贷款（credits）机器人不会收回或改动。放贷一旦成交，就按约定天期持有到期后回流。
+
+### 暂停
+
+把 `config.json` 顶层的 `paused` 改成 `true` 后，机器人每轮只撤销所有未成交挂单，不再挂新单；已经成交的放贷按原天期到期回流。改回 `false` 即恢复。
+
+### 请关闭 Bitfinex 原生自动放贷
+
+Bitfinex 的 Auto-Renew 会用利率 0（跟随 FRR）把整笔余额挂出去，和机器人争用同一笔资金。代码不会通过 API 开关 Auto-Renew，请在 Bitfinex 网页的放贷设置里手动关闭。
+
+---
+
+## 配置说明
+
+所有参数都在仓库根目录的 [`config.json`](https://github.com/xifeng008/bitfinex-lending-bot/blob/master/config.json)。
+
+**运行中热生效**：长跑作业每 `publish_every_minutes`（2 分钟）重新读取工作目录里的 `config.json`，并在发布看板前执行 `git fetch origin master` 后只更新 `config.json`。所以直接在 GitHub 上编辑并提交 `config.json`，通常几分钟内就会生效。修改 Python 代码则要等下一轮长跑作业重新检出代码才会生效。
+
+### 顶层字段
+
+| 字段 | 当前值 | 说明 |
+|---|---|---|
+| `_說明` | （说明文字） | 策略备注，程序不读取 |
+| `paused` | `false` | 全局暂停：撤销未成交挂单，不再挂新单 |
+| `loop_interval_seconds` | `60` | 长跑模式每隔多少秒检查一次 |
+| `publish_every_minutes` | `2` | 长跑中每隔多少分钟重读配置、写本地看板并请求刷新公开站 |
+
+### 各币种字段（`currencies.UST` 与 `currencies.USD`）
+
+| 字段 | 当前值 | 说明 |
+|---|---|---|
+| `enabled` | UST `true`，USD `false` | 是否启用该币种 |
+| `min_offer_size` | `150` | 最小挂单金额（Bitfinex 对 USD/UST 的下限为 150） |
+| `max_offer_size` | `500` | 单笔挂单目标上限，约 500 一笔 |
+| `num_ladder_steps` | `1` | `1` 表示按约 `max_offer_size` 拆分；大于 1 时启用旧的阶梯拆分方式 |
+| `preferred_daily_rate_pct` | `0.026` | 仅在 FRR 取不到时作为起始价的后备，且不低于 `min_daily_rate_pct` |
+| `rate_step_pct` | `0.001` | 每档降价的日利率幅度 |
+| `rate_step_minutes` | `120` | 相邻两档之间的最短间隔（分钟） |
+| `min_daily_rate_pct` | `0.026` | 正常利率下限 |
+| `floor_hold_minutes` | `1440` | 在正常下限挂满多少分钟后，才允许再降到绝对下限 |
+| `absolute_min_daily_rate_pct` | `0.025` | 绝对利率下限 |
+| `reprice_tolerance_pct` | `0.5` | 当前利率比目标价高出多少 % 才撤单重挂 |
+| `max_period_days` | `30` | 天期上限，程序硬性不超过 30 |
+| `consolidate_dust` | `true` | 是否启用零头并单 |
+| `min_dust_consolidate_size` | `5.0` | 触发零头并单所需的最小可用余额；低于此值的残留不并单 |
+| `reserve_amount` | `0` | 留在钱包里不挂出的金额 |
+| `max_lend_amount` | `0` | 最大放贷总额（生息中 + 未使用 + 挂单中），`0` 表示不限 |
+| `markets` | `[30]` | 读取成交带时参考的天期市场 |
+| `band_hours` | `1` | 成交带回看的小时数 |
+| `start_percentile` / `floor_percentile` / `decay_minutes` / `rung_spread_percentile` | `90` / `40` / `90` / `5` | 旧的成交带分位定价参数；当前 FRR 阶梯策略下不再决定挂单利率 |
+| `fast_fill_share` | `0` | 新资金分配到较短天期市场的比例，`0` 表示不分配 |
+| `switch_to_short_after_minutes` | `0` | 长天期挂单闲置多久后改挂短天期，`0` 表示关闭 |
+| `spike_percentile` / `spike_lookback_hours` | `90` / `168` | 旧的「尖峰锁仓」参数，当前天期只按挂单自身利率分档，不再使用 |
+
+另外，代码还支持可选字段 `consolidate_dust_minutes`（零头并单的最短间隔，默认 45），当前 `config.json` 没有写这个字段。
+
+---
+
+## GitHub Actions 部署
+
+### 所需 Secrets
+
+仓库 → Settings → Secrets and variables → Actions：
+
+| 名称 | 用途 |
+|---|---|
+| `BFX_API_KEY` | Bitfinex API Key |
+| `BFX_API_SECRET` | Bitfinex API Secret |
+
+`GITHUB_TOKEN` 由 Actions 自动提供，不需要手动配置。建议 API 密钥只勾选 Margin Funding 的读取权限和挂单 / 撤单 / 收回权限，不要勾选提现或交易权限。
+
+### `Bitfinex Lending Bot`（`.github/workflows/lending-bot.yml`）
+
+- **触发**：定时 `*/15 * * * *`（GitHub 定时任务经常延迟），以及手动 `workflow_dispatch`。手动触发可填 `dry_run`（默认 `false`）和 `loop_minutes`（默认 `0`，即只跑一轮）。
+- **长跑时长**：定时触发固定 `LOOP_MINUTES=340`；手动触发按 `loop_minutes`。作业超时上限 358 分钟。
+- **权限**：`contents: read`、`pages: write`、`id-token: write`、`actions: write`（用于派发看板刷新）。
+- **并发**：`concurrency: lending-bot`，`cancel-in-progress: false`，同一时间只有一个放贷作业在跑。
+- **长跑中的发布**：设置了 `PUBLISH_IN_LOOP=1` 和 `TRIGGER_PAGES_ON_CHANGE=1`。挂单、在贷或钱包发生变化时，或到达 `publish_every_minutes` 间隔时，机器人会写本地看板、拉取远程 `config.json`，并派发 `Pages Dashboard` 刷新公开站。
+- **作业结束**：无论成功失败都会再生成一次看板并部署到 GitHub Pages，方便在看板上看到错误日志。
+- **自动接力**：作业结束时，如果没有被取消、且没有已排队的放贷作业，会用 `gh workflow run lending-bot.yml --ref master -f loop_minutes=340 -f dry_run=false` 排队下一轮 340 分钟长跑，避免依赖不稳定的定时触发。
+
+### `Pages Dashboard`（`.github/workflows/pages-dashboard.yml`）
+
+- **触发**：定时 `*/5 * * * *` 兜底刷新，以及 `workflow_dispatch`（由放贷长跑派发，可带上最新一笔运行记录）。
+- **权限**：构建作业为 `contents: read`、`pages: write`、`id-token: write`；部署作业额外有 `contents: write` 和 `actions: write`，用于卡住时的恢复。
+- **并发**：`concurrency: pages-dashboard`，`cancel-in-progress: true`。
+- **内容**：只读取账户并重新生成看板，不执行放贷。
+- **部署后核对**：部署完成后运行 `lending.pages_verify`，检查公开站的 `generated_ms` 是否跟上本次构建。如果确认公开站卡住，会创建一个空提交并重新派发本工作流（仓库里那些 `pages: empty commit` 提交就是这样来的）。
+
+---
+
+## 目录结构
 
 ```
 .
-├── README.md                            # 项目说明
-├── config.json                          # 放贷参数
+├── README.md
+├── config.json                           # 放贷参数
 ├── requirements.txt / pyproject.toml / pytest.ini
-├── .github/workflows/lending-bot.yml    # Actions 长跑；账面变化时请求刷新公开站
-├── .github/workflows/pages-dashboard.yml# 并行刷新公开看板(变化时立刻部署,日程兜底)
-├── src/                                 # 唯一的应用源码树
-│   ├── lending/                         # 生产代码包（用 python -m lending.* 启动）
-│   │   ├── bfx.py                       # REST 客户端、字段常量、日志、.env
-│   │   ├── pricing.py                   # 定价纯函数（无网络 I/O）
-│   │   ├── bot.py                       # 挂单编排与长跑循环
-│   │   ├── pages_sync.py                # 侦测账面变化并请求 Pages 刷新
-│   │   ├── dashboard.py + dashboard.html# 本机只读看板（localhost:8899）
-│   │   └── publish.py                   # 写本地 dashboard/（gitignore），供 Actions 上传
-│   ├── tests/                           # 单元测试
-│   ├── tools/                           # backtest / export_history
-│   └── web/                             # 公开看板前端源（index.html、css/、js/）
-└── dashboard/                           # 本地/CI 构建输出（已 gitignore，不提交）
+├── .github/workflows/
+│   ├── lending-bot.yml                   # 放贷长跑，结束时排队下一轮
+│   └── pages-dashboard.yml               # 刷新并部署公开看板
+└── src/
+    ├── lending/
+    │   ├── bfx.py                        # REST 客户端、字段常量、天期上下限、.env 读取
+    │   ├── pricing.py                    # 定价纯函数：FRR 阶梯降价、拆单、天期分档
+    │   ├── bot.py                        # 挂单编排、零头并单、长跑循环、拉取远程配置
+    │   ├── publish.py                    # 生成 dashboard/（data.json、live/ 快照、前端文件）
+    │   ├── pages_sync.py                 # 检测账面变化并派发 Pages Dashboard
+    │   ├── pages_verify.py               # 部署后核对公开站是否更新，卡住时恢复
+    │   ├── dashboard.py + dashboard.html # 本机只读看板（http://localhost:8899）
+    ├── tests/                            # 单元测试
+    ├── tools/
+    │   ├── backtest.py                   # 用公开 K 线做策略回测
+    │   └── export_history.py             # 导出历史账务到 history/（已 gitignore）
+    └── web/                              # 公开看板前端源码
+        ├── index.html
+        ├── css/app.css
+        └── js/app.js
 ```
 
-改公开看板请编辑 `src/web/`。`python -m lending.publish` 会把静态文件复制到本地 `dashboard/`，并写入 `dashboard/data.json`（不会用源码覆盖已有的 data.json）。公开地址仍是 <https://xifeng008.github.io/bitfinex-lending-bot/>，由 GitHub Actions 部署，不再使用仓库里的 `/docs` 目录。
-
+`dashboard/` 是本地和 CI 的构建输出，已加入 `.gitignore`，不会提交。
 
 ---
 
-# 挂单策略
+## 本地运行与测试
 
-## 一、每轮执行流程
+需要 Python 3.11 及以上。
 
-长跑模式下每 60 秒做一遍（单次模式只做一遍）：
-
-1. **读市场**：抓全市场最近 4 小时的实际成交，分别整理 **2 天期**与 **7 天期**两个市场的成交利率分布。若成交接口失败（例如 HTTP 5xx），不会退回订单簿最低价，而是沿用进程里上一份成交带，并跳过本轮对已有挂单的向下重挂。
-2. **调整旧挂单**：每笔挂单按「已经挂了多久」算出目标价（越久越低），目前利率偏高超过 2% 就撤单重挂，新单继承旧单的年龄。
-3. **处理零头**：可用余额不足最小挂单额（150）但还有挂单时，撤回最新的一笔，把零头并进去一起重挂。
-4. **挂新资金**：可用余额 − `reserve_amount`，拆成多笔（见「三」），每笔在两个市场中挑**目标价较高的**挂出。
-5. **决定天期**：按 7 天期市场定价的就是 7 天；按 2 天期定价的单，只有利率达到「近一周尖峰」才锁满 7 天，否则 2 天。
-
-任一币种失败会以非零状态码结束，GitHub Actions 显示红灯，错误内容也会进看板的运行记录。
-
-## 二、为什么这样定价
-
-### 旧版实际表现：成交利率 7~9%，实现年化只有 5.2%
-
-依据 2026-08-21 ~ 09-21 的一笔真实账务回看：成交加权日利率 0.0205%（年化 7.5%），
-但以钱包余额算的实现年化只有 **5.2%**。差距主要来自资金闲置：
-
-| 时间去哪了 | 占比 | 原因 |
-|---|---|---|
-| 放贷中生息 | 66% | — |
-| 挂单等成交 | 6% | 正常代价 |
-| **完全没挂单** | **27%** | 见下 |
-
-没挂单的 27% 有三个来源，现行策略各有对策：
-
-| 来源 | 证据 | 对策 |
-|---|---|---|
-| GitHub 排程 `*/15` 实际上**每 4 小时才跑一次**（中位约 231 分钟） | 近 50 次执行间隔 102~413 分钟；放贷回流到下一笔挂单中位数约 2 小时 | **长跑模式**：每个工作跑 340 分钟、每 60 秒检查一次，不再依赖排程准时 |
-| 近 50 次执行里有多次挂单失败 | `Invalid offer: not enough … balance`：等分金额的浮点尾差让最后一笔略大于余额 | 金额一律无条件舍去到 0.01 |
-| 部分成交留下 **< 150 的零头**，挂不出去 | 例如挂 155.9 成交 30.5，剩 125.4 闲置到下一笔回流 | 零头并单：撤回最新一笔挂单一起重挂 |
-
-### 7 天期市场通常比 2 天期更贵
-
-Bitfinex 的 funding 成交按天期分市场。同一时刻，借 7 天的人付的利率往往高于借 2 天的（近两年多数月份倍数约 1.1~3.3）。默认 `fast_fill_share=0`：**新资金全部挂到目标价较高的市场（通常 7 天）追求年化**；目标价绝不超过该市场成交带最高价，避免挂在 tape 上方空转。长天期挂单闲置超过 `switch_to_short_after_minutes`（默认 45 分钟）且短天期有成交时，改挂 2 天期回收。需要更激进成交时可把 `fast_fill_share` 调高。
-
-借方可以提前还款（2 天期放贷实际持有时间中位数往往只有数小时），所以 7 天只是**上限**，不是保证锁 7 天；但资金最慢 7 天一定回来，这就是流动性红线的意义。
-
-### 按年龄递减定价，而不是固定阶梯
-
-每笔挂单刚送出时挂在近 4 小时成交的**第 80 分位**，之后随时间线性往下走，**90 分钟**降到**第 40 分位**。多笔阶梯用 `rung_spread_percentile` **向下**错开（默认 5 → 约 80/75/70/65）。偏高超过容差（默认 0.5%）再撤单重挂；目标价仍封顶在成交带最高价。新单继承年龄，不会每次都从最高分位重来。
-
-### 不用 FRR，也不用订单簿最低价
-
-ticker 的 FRR 是「已提供资金」的加权平均，含过去锁进去的长天期高利单，通常系统性高于当下短天期成交价，挂在那里几乎不成交。订单簿最低报价等于当全市场最便宜的钱。本仓库只按**真正成交过的价格**定价；成交接口暂时失败时，沿用进程内上一份成交带，**不会**砸到订单簿最佳价。
-
-### 回测（模型估计，看相对差距）
-
-`python src/tools/backtest.py` 用 fUSD 2 天期与 7 天期的 15 分钟 K 线重播（公开接口，第一次会缓存到 `.cache/`）。成交条件是「该市场该 15 分钟的最高成交价 ≥ 挂单利率」；借方持有时间按内置的经验分布抽样。
-
-一次两年回测的相对结果（绝对值偏乐观，未计入 API 失败与排队优先权）：
-
-| 策略 | 机器人间隔 | 放贷中 | 等成交 | 成交加权利率 | **实现年化** |
-|---|---|---|---|---|---|
-| 旧版（2 天期阶梯） | 240 分钟（旧排程实况） | 75% | 18% | 0.0201% | 5.7% |
-| 旧版（2 天期阶梯） | 15 分钟 | 85% | 15% | 0.0185% | 5.8% |
-| **现行（双市场递减）** | 240 分钟 | 88% | 7% | 0.0224% | 7.6% |
-| **现行（双市场递减）** | **15 分钟（近似长跑）** | **95%** | **5%** | **0.0224%** | **8.5%** |
-
-参数扫描（起始分位 75~99、最低分位 30~50、递减 120~720 分钟）结果大致落在平坦区间，默认值不是过度拟合的尖点。
-
-## 三、金额怎么拆
-
-```
-n = min(num_ladder_steps, 可用资金 ÷ min_offer_size)   ← 每笔不低于交易所最小额
-n = max(n, ⌈可用资金 ÷ max_offer_size⌉)                ← 每笔不超过单笔上限
-n = max(1, min(n, 可用资金 ÷ min_offer_size))          ← 防呆
-每笔金额 = ⌊可用资金 ÷ n⌋（无条件舍去到 0.01）
-```
-
-| 可用余额 | 拆成 | 每笔金额 |
-|---|---|---|
-| 100 | 不挂单 | 低于交易所最小额 150 |
-| 160 | 1 笔 | 160 |
-| 623 | 4 笔 | 155.75 × 4 |
-| 6,000 | 4 笔 | 1,500 × 4 |
-| 25,000 | 5 笔 | 5,000 × 5 |
-| 120,000 | 24 笔 | 5,000 × 24 |
-
-每笔独立定价、独立递减。想拉开价位可以设 `rung_spread_percentile`（向下错开）；想把部分新资金直接挂 2 天可以设 `fast_fill_share`；长天期闲置改挂短天期看 `switch_to_short_after_minutes`。
-
-## 四、天期：最长 7 天
-
-| 情况 | 天期 |
-|---|---|
-| 按 7 天期市场定价成交 | 7 天 |
-| 按 2 天期市场定价，利率 ≥ 近一周 2 天期收盘价第 `spike_percentile`（90）分位 | `max_period_days`（7）天，尖峰锁仓 |
-| 按 2 天期市场定价，一般行情 | 2 天 |
-
-`MAX_PERIOD_DAYS = 7` 写在 `src/lending/bfx.py` 里，`max_period_days` 设更大也会被压回 7，送单前还有 `clamp_period` 检查。放贷一旦成交就不能提前收回，所以这条红线保证**资金最慢 7 天全部回到钱包**。
-
-## 五、请在交易所关掉原生自动放贷
-
-Bitfinex 网页里的 Auto-Renew 会用「利率 0（跟随 FRR）」把整笔余额挂出，和机器人抢同一笔钱：机器人把它当过时旧单取消、改挂自己的价，两套系统互相拆台。
-
-**本仓库的代码不会通过 API 开关 Auto-Renew**，请到 Bitfinex 的 funding / 自动放贷设置里手动关闭。确认方式：挂单记录里不应再出现「利率 0.0000%/日」的整笔大额挂单。
-
----
-
-# 配置文件 config.json
-
-所有利率单位都是**每日利率 %**（0.02 = 0.02%/日 ≈ 年化 7.3%）。
-
-本仓库当前相关默认值：
-
-| 字段 | 本仓库当前值 | 说明 |
-|---|---|---|
-| `paused` | `false` | **暂停挂单**（全局）。`true` = 收回所有未成交挂单、不再挂新单 |
-| `loop_interval_seconds` | 60 | 长跑模式每隔几秒检查一次 |
-| `publish_every_minutes` | **2** | 长跑模式每隔几分钟发布一次看板，并重读工作目录里的 `config.json` |
-| `enabled` | UST `true`，USD `false` | 是否启用该币种。USDT 在 API 里叫 `UST` |
-| `min_offer_size` | 150 | 最小挂单金额（Bitfinex 对 USD/UST 规定最少 150） |
-| `max_offer_size` | 5000 | 单笔挂单上限，资金多时自动拆更多笔 |
-| `num_ladder_steps` | 4 | 最多拆成几笔 |
-| `rung_spread_percentile` | 5 | 每多一笔，起始分位**往下**错开几分位（0 = 各笔同价；夹在 floor~99） |
-| `fast_fill_share` | 0 | 新资金挂到较短天期市场的比例（0 = 全挑最高目标价；1 = 全走短天期） |
-| `switch_to_short_after_minutes` | 45 | 长天期挂单闲置几分钟后改挂短天期（0 = 不切换） |
-| `markets` | [2, 7] | 定价参考哪几个天期的成交市场（> 7 会被压回 7） |
-| `band_hours` | 4 | 成交带回看几小时 |
-| `start_percentile` | 80 | 新挂单挂在成交带第几分位（目标价仍 ≤ 成交带最高价） |
-| `floor_percentile` | 40 | 递减到的最低分位 |
-| `decay_minutes` | 90 | 几分钟从起始分位降到最低分位（0 = 不递减） |
-| `reprice_tolerance_pct` | 0.5 | 目前利率比目标高超过几 % 才撤单重挂 |
-| `min_daily_rate_pct` | 0.01 | 利率地板，目标价不低于此 |
-| `max_period_days` | 7 | 天期上限，**程序硬性 ≤ 7** |
-| `spike_percentile` | 90 | 2 天期单利率达近一周收盘第几分位就锁满天期（100 = 不锁） |
-| `spike_lookback_hours` | 168 | 尖峰门槛回看几小时 |
-| `consolidate_dust` | true | 零头不足最小额时撤回最新挂单并入 |
-| `max_lend_amount` | 0 | **最大放贷总额**（生息中 + 挂单中），达到就停止新增。0 = 不限 |
-| `reserve_amount` | 0 | 保留在钱包不挂出的金额 |
-
-## 想调整策略时
-
-| 目标 | 怎么做 |
-|---|---|
-| 更快成交、减少等待 | `start_percentile` 调低、`decay_minutes` 调短、`switch_to_short_after_minutes` 调短、`fast_fill_share` 调高 |
-| 更贪心等高利率 | `start_percentile` 调高（仍 ≤ 成交带最高价）、`floor_percentile` 调高、`switch_to_short_after_minutes` 拉长或关闭 |
-| 资金一定要 2 天内回来 | `max_period_days` 设 2、`markets` 设 `[2]`（年化通常会低一些） |
-| 拒绝低利率行情 | `min_daily_rate_pct` 调高（过高会大量空转） |
-| 限制总投入金额 | `max_lend_amount` |
-| 留一笔钱不放贷 | `reserve_amount` |
-| 加开币种 | 把对应币种的 `enabled` 改为 `true`，或按相同格式新增 |
-
-改完可以先跑 `python src/tools/backtest.py` 看回测影响（见「本机测试」）。
-
-## 暂停与恢复
-
-`config.json` 最上层的 `paused` 控制全局暂停：
-
-```json
-{ "paused": true, ... }
-```
-
-暂停时机器人每轮只做两件事：**收回所有未成交的挂单**，然后停手不挂新单。
-看板照常更新，运行记录会显示「挂单已暂停」。
-
-长跑作业会按 `publish_every_minutes`（本仓库为 2 分钟）重读工作目录里的 `config.json`；发布前会尝试 `git fetch` 并只更新远程的 `config.json`，因此你在 GitHub 上提交的配置，通常在下一轮之后生效。挂单或在贷一有变化，长跑作业会写出本地看板并派发 `pages-dashboard`，公开站通常约一分钟内更新；没有变化时仍按该间隔与日程兜底刷新。注意：正在跑的作业用的是启动时检出的 Python 代码（`src/lending/`），**改 Python 代码需要重新派发作业**才会生效，当前长跑不会被这次提交打断。
-
-**已经成交的放贷无法提前收回**，但天期上限 7 天，暂停后最慢一周资金全部回到钱包。可在看板「明细 → 放贷中」里看到期时间。
-
-恢复：把 `paused` 改回 `false`。
-
-若想连 GitHub Actions 都不跑，到仓库的 Actions → Bitfinex Lending Bot → 右上 `⋯` → Disable workflow；这样看板也会停止更新，通常没必要。
-
-## 修改参数
-
-公开看板已不再提供「参数设置」页和密码解锁。要调整参数，直接在 GitHub 编辑
-[config.json](https://github.com/xifeng008/bitfinex-lending-bot/edit/master/config.json) 并 Commit；
-长跑中的机器人会定期拉取 `master` 上的 `config.json`，运行记录里可以看到新参数的效果。
-
----
-
-# 部署
-
-## 1. 建立 Bitfinex API 密钥
-
-到 [Bitfinex API Keys](https://setting.bitfinex.com/api) 建立密钥，权限**只勾**：
-
-- Margin Funding → **Get funding statuses and info**（读取）
-- Margin Funding → **Offer, cancel and close funding**（挂单 / 撤单）
-
-不要勾提现（Withdraw）或交易权限。
-
-同时请在 Bitfinex 网页关闭原生自动放贷（见上文第五节）。
-
-## 2. 设置 GitHub Secrets
-
-仓库 → Settings → Secrets and variables → Actions → New repository secret：
-
-| 名称 | 内容 |
-|---|---|
-| `BFX_API_KEY` | API Key |
-| `BFX_API_SECRET` | API Secret |
-
-> 用 PowerShell 管道写入 Secrets 可能在值前面加上看不见的 BOM，导致 API 签名失败。请直接在 GitHub 网页粘贴，或用 Bash。机器人会自动去掉密钥开头的 BOM 与空白。
-
-## 3. 排程与长跑模式
-
-[`.github/workflows/lending-bot.yml`](.github/workflows/lending-bot.yml) 大约每 15 分钟**尝试**启动一个工作，但真正的检查频率不靠排程本身：每个工作在 `LOOP_MINUTES=340` 分钟内每 60 秒检查一次。`concurrency` 保证同时只有一个工作在跑，前一个结束后下一个接手。
-
-- **公开仓库**：Actions 分钟数通常足够 24 小时长跑
-- **私人仓库**：每月免费分钟有限，往往不够全天长跑。需要把排程触发的 `LOOP_MINUTES` 改成 `0`，或改在自己的机器上跑 `LOOP_MINUTES=1440 PYTHONPATH=src python -m lending.bot`
-
-手动触发（workflow_dispatch）时，请显式填写 `loop_minutes`（本仓库正式运行用 340），并保持 `dry_run=false`。若填 0，则只跑一轮就结束，适合测试。
-
-## 4. 测试
-
-仓库 → Actions → Bitfinex Lending Bot → **Run workflow**，勾选 `dry_run` 先跑一次，确认日志里的挂单计划合理，再取消勾选正式执行。
-
----
-
-# 收益看板
-
-网址：<https://xifeng008.github.io/bitfinex-lending-bot/>
-
-每个 Actions 作业会把「账户状态 + 运行日志」写入本地 `dashboard/data.json`，并同时写入按 UTC 分钟命名的 `live/YYYYMMDDHHMM.json` 槽位（预写未来几分钟，避免 404 被 CDN 缓存），同步 `src/web` 前端，再通过 GitHub Pages 发布。GitHub Pages 对 `data.json` 固定 `Cache-Control: max-age=600` 且忽略查询串，前端每 15 秒（标签页重新可见时也会）去拉这些分钟槽位，取 `generated_ms` 最新的一份，并显示「数据更新于 …（N 秒/分钟前）GMT+8」；若快照超过约 4 分钟未更新会提示可能已过时。长跑在借贷变化时会派发 Pages 刷新并把最新执行纪录合并进去，避免运行记录停在旧时间戳。请硬刷新一次以加载最新前端（`index.html` 仍可能被缓存约 10 分钟）。
-
-> **这份数据是公开的。** 仓库和 GitHub Pages 都公开，任何人打开网址都能看到钱包余额、每日利息、放贷部位与运行日志，而且可能被搜索引擎索引。这是刻意的选择（看板公开）。旧版曾把明文 `data.json` 提交进仓库，那些内容仍可能留在 git 历史里。
-
-显示内容包括：钱包总额与分配（放贷中会拆出生息中 / 已提供，以及挂单中 / 闲置）、总收益（已发布账本的累计实领，并标明日期范围）、每日实领折线、明细折叠列表，以及最近若干次机器人运行记录。
-
-## 本机看板
-
-```
-PYTHONPATH=src python -m lending.dashboard
-```
-
-会在本机打开 <http://localhost:8899>，数据直接来自 Bitfinex API，不经过第三方、不对外公开，每 60 秒更新。需要本机 `.env` 或环境变量里的读取权限密钥。
-
----
-
-# 本机测试
-
-```
+```bash
 pip install -r requirements.txt
 ```
 
-在项目目录建立 `.env`（已被 `.gitignore` 排除）：
+在仓库根目录创建 `.env`（已 gitignore）：
 
 ```
 BFX_API_KEY=你的key
@@ -300,41 +212,50 @@ BFX_API_SECRET=你的secret
 DRY_RUN=1
 ```
 
-执行 `PYTHONPATH=src python -m lending.bot`。`DRY_RUN=1` 只会打印将要执行的动作，不会真正下单或取消。
+运行机器人：
 
-单元测试（纯函数：定价、拆单、天期上限）：
+```bash
+# 只跑一轮；DRY_RUN=1 只打印将要执行的动作，不会真正下单或撤单
+PYTHONPATH=src python3 -m lending.bot
 
-```
-python -m pytest -q
-```
-
-如果没有安装 pytest，也可以：
-
-```
-PYTHONPATH=src python -c "import tests.test_pricing as t; import traceback
-for n in dir(t):
-    if n.startswith('test_'):
-        getattr(t, n)()
-"
+# 本机长跑 5 分钟
+DRY_RUN=1 LOOP_MINUTES=5 PYTHONPATH=src python3 -m lending.bot
 ```
 
-回测（第一次会从公开 API 下载约 2 年的 15 分钟 K 线并缓存到 `.cache/`）：
+本地看板：
 
-```
-python src/tools/backtest.py           # 旧版 vs 现行策略、不同执行频率
-python src/tools/backtest.py --grid    # 加上参数扫描
-```
+```bash
+# 生成本地 dashboard/（前端 + data.json + live/ 快照），再用任意静态服务器打开
+PYTHONPATH=src python3 -m lending.publish
+python3 -m http.server -d dashboard 8000
 
-长跑模式本机试跑（DRY_RUN 下只打印动作）：
-
-```
-DRY_RUN=1 LOOP_MINUTES=5 PYTHONPATH=src python -m lending.bot
+# 或者启动本机只读看板，直接从 Bitfinex API 读取数据：http://localhost:8899
+PYTHONPATH=src python3 -m lending.dashboard
 ```
 
-导出历史账务（可选，结果默认写到本机 `history/`，该目录已加入 `.gitignore`，不要提交到公开仓库）：
+测试：
 
-```
-python src/tools/export_history.py            # 导出配置里的币种
-python src/tools/export_history.py UST        # 只导出 USDT
+```bash
+PYTHONPATH=src python3 -m pytest -q src/tests
 ```
 
+工具：
+
+```bash
+# 回测（第一次会下载公开 K 线并缓存到 .cache/）
+PYTHONPATH=src python3 src/tools/backtest.py
+PYTHONPATH=src python3 src/tools/backtest.py --grid
+
+# 导出历史账务到 history/
+PYTHONPATH=src python3 src/tools/export_history.py UST
+```
+
+`backtest.py` 模拟的是早期的成交带分位策略，结果不能代表当前 FRR 阶梯策略的收益。
+
+---
+
+## 风险提示
+
+- 本项目按现状提供，不构成任何投资建议。放贷利率随市场变化，成交和收益都不保证。
+- 放贷资金借出后要等到期才能收回，天期最长 30 天；交易所本身也存在平台风险。
+- 看板和运行日志是公开的，请不要把 API 密钥或任何私密信息写进仓库。
