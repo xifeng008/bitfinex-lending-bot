@@ -313,6 +313,49 @@
   .earn-table th { background: #182119; color: var(--muted); font-weight: 700; text-align: right; }
   .earn-table th:first-child, .earn-table td:first-child { text-align: left; }
   .earn-table tr + tr td { border-top: 1px solid #24312a; }
+  /* 每日收益:范围标记 + 日期筛选 */
+  .earn-daily-head {
+    display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+    margin: 14px 0 10px;
+  }
+  .earn-daily-head .sec { margin: 0; }
+  .earn-scope {
+    font-size: 11px; font-weight: 700; color: var(--mint);
+    background: var(--mint-dim); border: 1px solid rgba(74,222,128,.25);
+    border-radius: 999px; padding: 3px 9px; white-space: nowrap;
+  }
+  .earn-filter {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+    margin-bottom: 8px; padding: 8px 10px;
+    background: rgba(8,12,10,.45); border: 1px solid rgba(49,71,57,.8); border-radius: 14px;
+  }
+  .earn-filter-lab { font-size: 12px; font-weight: 700; color: var(--muted); white-space: nowrap; }
+  .earn-filter-row {
+    display: flex; align-items: center; gap: 6px; flex: 1 1 220px; min-width: 0; flex-wrap: wrap;
+  }
+  .earn-date {
+    color-scheme: dark;
+    flex: 1 1 0; min-width: 0; max-width: 100%;
+    min-height: 38px; padding: 6px 10px;
+    background: var(--surface2); color: var(--text);
+    border: 1px solid var(--line); border-radius: 10px;
+    font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums;
+  }
+  .earn-date:focus { outline: none; border-color: rgba(74,222,128,.55); box-shadow: 0 0 0 3px rgba(74,222,128,.12); }
+  .earn-date:disabled { opacity: .5; }
+  .earn-date::-webkit-calendar-picker-indicator { cursor: pointer; opacity: .8; }
+  @media (max-width: 560px) {
+    /* 手机上日期筛选单独占满一行,重置按钮换到下一行,避免日期文字被挤掉 */
+    .earn-filter-row { flex: 1 1 100%; }
+    .earn-date { flex: 1 1 calc(50% - 16px); padding: 6px 8px; }
+    .earn-reset { flex: 1 1 100%; margin-left: 0; }
+    .earn-reset[hidden] { display: none; }
+  }
+  .earn-filter-sep { color: var(--muted); font-size: 12px; font-weight: 700; flex: 0 0 auto; }
+  .earn-reset { flex: 0 0 auto; min-height: 38px; padding: 6px 14px; color: var(--mint); border-color: rgba(74,222,128,.35); }
+  .earn-filter-hint { margin: 0 0 8px; }
+  .earn-filter-hint:empty { display: none; }
+  .earn-table td.earn-empty { text-align: center; color: var(--muted); padding: 18px 12px; white-space: normal; }
   .earn-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
   .linkish {
     border: 1px solid var(--line); background: var(--surface2); color: var(--muted);

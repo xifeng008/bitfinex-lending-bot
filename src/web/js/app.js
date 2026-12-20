@@ -1,4 +1,8 @@
-let chart, payload, chartRange = "all", runsExpanded = false;
+let chart, payload, runsExpanded = false;
+// 收益详情:折线图默认近 14 日,每日收益表默认近 7 日;日期筛选只作用于表格与 CSV。
+const CHART_DAYS = 14;
+const TABLE_DAYS = 7;
+const earnFilter = { from: "", to: "" };
 const RUN_PREVIEW = 5;
 const POLL_MS = 15000;
 const STALE_MS = 4 * 60 * 1000;
@@ -73,6 +77,35 @@ function windowMeta(daily) {
   return { rows, net, gross, fee, days: rows.length, estimated: rows.some(r => r.fee_estimated) };
 }
 let lastEarnSeries = [];
+let lastEarnCtx = null; // { d, unit } 供日期筛选变更后只重绘总览
+function earnFilterActive() { return !!(earnFilter.from || earnFilter.to); }
+function onEarnFilterChange() {
+  const f = document.getElementById("earnFrom");
+  const t = document.getElementById("earnTo");
+  earnFilter.from = (f && f.value) || "";
+  earnFilter.to = (t && t.value) || "";
+  if (lastEarnCtx) renderOverview(lastEarnCtx.d, lastEarnCtx.unit);
+}
+function resetEarnFilter() {
+  earnFilter.from = "";
+  earnFilter.to = "";
+  const f = document.getElementById("earnFrom");
+  const t = document.getElementById("earnTo");
+  if (f) f.value = "";
+  if (t) t.value = "";
+  if (lastEarnCtx) renderOverview(lastEarnCtx.d, lastEarnCtx.unit);
+}
+function bindEarnFilter() {
+  for (const id of ["earnFrom", "earnTo"]) {
+    const el = document.getElementById(id);
+    if (el && !el.dataset.bound) {
+      el.dataset.bound = "1";
+      el.addEventListener("change", onEarnFilterChange);
+      el.addEventListener("input", onEarnFilterChange);
+    }
+  }
+}
+bindEarnFilter();
 function downloadEarnCsv() {
   const rows = lastEarnSeries || [];
   if (!rows.length) { alert("暂无收益明细可下载"); return; }
@@ -211,15 +244,6 @@ function filterDaily(daily, range) {
   return daily.filter(x => x.date >= start.toISOString().slice(0, 10));
 }
 
-function availableRanges(daily) {
-  const n = (daily || []).length;
-  const out = [];
-  if (n >= 30) out.push({ key: "30", label: "30天" });
-  if (n >= 90) out.push({ key: "90", label: "90天" });
-  if (n >= 180) out.push({ key: "180", label: "180天" });
-  out.push({ key: "all", label: "全部" });
-  return out;
-}
 
 function groupLoans(items) {
   const map = new Map();
@@ -305,6 +329,47 @@ function historyLabel(daily, d30, d7) {
   // only show 7d subline when it differs from 30d
   if (Math.abs(Number(d30) - Number(d7)) < 1e-9) return "近30日与近7日相同";
   return `含近7日 +${fmt(d7, 2)}`;
+}
+
+function renderEarnFilter(rows, filtering, lo, hi) {
+  const f = document.getElementById("earnFrom");
+  const t = document.getElementById("earnTo");
+  const reset = document.getElementById("earnReset");
+  const scope = document.getElementById("earnScope");
+  const hint = document.getElementById("earnFilterHint");
+  bindEarnFilter();
+  if (rows.length) {
+    const minD = rows[0].date, maxD = rows[rows.length - 1].date;
+    for (const el of [f, t]) {
+      if (!el) continue;
+      el.min = minD; el.max = maxD; el.disabled = false;
+    }
+  } else {
+    for (const el of [f, t]) if (el) el.disabled = true;
+  }
+  // 不覆盖用户正在编辑的输入框
+  if (f && document.activeElement !== f && f.value !== earnFilter.from) f.value = earnFilter.from;
+  if (t && document.activeElement !== t && t.value !== earnFilter.to) t.value = earnFilter.to;
+  if (reset) reset.hidden = !filtering;
+  const n = lastEarnSeries.length;
+  const sum = lastEarnSeries.reduce((s, r) => s + r.net, 0);
+  if (!filtering) {
+    if (scope) scope.textContent = rows.length ? `近 ${Math.min(TABLE_DAYS, rows.length)} 日` : "";
+    if (hint) hint.textContent = rows.length > TABLE_DAYS
+      ? `默认显示近 ${TABLE_DAYS} 日，查看其他时间请使用上方日期筛选`
+      : "";
+    return;
+  }
+  if (scope) scope.textContent = `筛选结果 · ${n} 日`;
+  let rangeText;
+  if (lo && hi) rangeText = `${lo} 至 ${hi}`;
+  else if (lo) rangeText = `${lo} 起`;
+  else rangeText = `截至 ${hi}`;
+  if (hint) {
+    hint.textContent = n
+      ? `筛选 ${rangeText} · 共 ${n} 日，实领合计 +${fmt(sum, 2)}`
+      : `筛选 ${rangeText} · 共 0 日`;
+  }
 }
 
 function renderOverview(d, unit) {
@@ -431,31 +496,32 @@ function renderOverview(d, unit) {
   document.getElementById("kpis").innerHTML = kpiHtml.join("");
 
   // Interest history + 收益详情
+  lastEarnCtx = { d, unit };
   const daily = d.earnings.daily || [];
-  const ranges = availableRanges(daily);
-  if (!ranges.some(r => r.key === chartRange)) chartRange = "all";
-  const host = document.getElementById("rangeChips");
-  host.innerHTML = ranges.map(r =>
-    `<button type="button" class="chip ${r.key === chartRange ? "on" : ""}" data-range="${r.key}">${r.label}</button>`
-  ).join("");
-  host.querySelectorAll(".chip").forEach(btn => {
-    btn.onclick = () => { chartRange = btn.dataset.range; renderOverview(d, unit); };
-  });
-  const seriesRaw = filterDaily(daily, chartRange);
-  const meta = windowMeta(seriesRaw);
-  lastEarnSeries = meta.rows.slice().reverse(); // newest first for table/csv
+  const allMeta = windowMeta(daily);
+  // 折线图固定展示近 14 日
+  const chartMeta = windowMeta(filterDaily(daily, String(CHART_DAYS)));
+  // 每日收益表:默认近 7 日;选了日期筛选则展示区间内全部记录
+  const filtering = earnFilterActive();
+  let lo = earnFilter.from, hi = earnFilter.to;
+  if (lo && hi && lo > hi) { const tmp = lo; lo = hi; hi = tmp; }
+  const tableRows = filtering
+    ? allMeta.rows.filter(r => (!lo || r.date >= lo) && (!hi || r.date <= hi))
+    : windowMeta(filterDaily(daily, String(TABLE_DAYS))).rows;
+  lastEarnSeries = tableRows.slice().reverse(); // newest first for table/csv
+  renderEarnFilter(allMeta.rows, filtering, lo, hi);
   const e = d.earnings || {};
-  const netTotal = e.net_total != null ? Number(e.net_total) : meta.net;
-  const grossTotal = e.gross_total != null ? Number(e.gross_total) : (meta.days ? meta.gross : (netTotal / 0.85));
+  const netTotal = e.net_total != null ? Number(e.net_total) : allMeta.net;
+  const grossTotal = e.gross_total != null ? Number(e.gross_total) : (allMeta.days ? allMeta.gross : (netTotal / 0.85));
   const feeTotal = e.fee_total != null ? Number(e.fee_total) : (grossTotal - netTotal);
-  const winDays = e.window_days != null ? Number(e.window_days) : meta.days;
+  const winDays = e.window_days != null ? Number(e.window_days) : allMeta.days;
   const winApr = e.window_apr_pct != null ? Number(e.window_apr_pct)
     : (lentTotal && winDays ? (netTotal / winDays) * 365 / lentTotal * 100 : 0);
-  const feeEst = (e.fee_mode || "").startsWith("estimated") || meta.estimated || e.gross_total == null;
+  const feeEst = (e.fee_mode || "").startsWith("estimated") || allMeta.estimated || e.gross_total == null;
   document.getElementById("earnCards").innerHTML = [
-    { lab: "实领收益", val: "+" + fmt(meta.net, 4), pos: true, tiny: winDays ? `近 ${winDays} 日记录` : "暂无记录" },
-    { lab: "账面收益", val: "+" + fmt(meta.gross, 4), pos: true, tiny: feeEst ? "由实领反推毛利息" : "账本毛利息" },
-    { lab: "服务费", val: fmt(meta.fee, 4), tiny: feeEst ? "估算 · 按 15% 平台费" : "账本费用" },
+    { lab: "实领收益", val: "+" + fmt(allMeta.net, 4), pos: true, tiny: winDays ? `近 ${winDays} 日记录` : "暂无记录" },
+    { lab: "账面收益", val: "+" + fmt(allMeta.gross, 4), pos: true, tiny: feeEst ? "由实领反推毛利息" : "账本毛利息" },
+    { lab: "服务费", val: fmt(allMeta.fee, 4), tiny: feeEst ? "估算 · 按 15% 平台费" : "账本费用" },
     { lab: "窗口年化", val: winDays && lentTotal ? fmt(winApr, 2) + "%" : "–",
       tiny: winDays && lentTotal ? `按近期实领与当前本金 · ${winDays} 日，非在贷年化` : "本金或天数不足" },
   ].map(c => `
@@ -466,8 +532,11 @@ function renderOverview(d, unit) {
     </div>`).join("");
 
   const table = document.getElementById("earnTable");
-  if (!meta.rows.length) {
+  if (!allMeta.rows.length) {
     table.innerHTML = '<tr><td class="empty" style="border:0">暂无每日收益</td></tr>';
+  } else if (!lastEarnSeries.length) {
+    table.innerHTML = '<tr><th>日期</th><th>实领收益</th><th>账面收益</th><th>服务费</th></tr>' +
+      '<tr><td class="empty earn-empty" colspan="4">所选日期范围内没有收益记录，换个日期试试，或点「重置」回到近 7 日</td></tr>';
   } else {
     table.innerHTML = `<tr><th>日期</th><th>实领收益</th><th>账面收益</th><th>服务费</th></tr>` +
       lastEarnSeries.map(r => `<tr>
@@ -481,6 +550,7 @@ function renderOverview(d, unit) {
     (feeEst ? "说明：实领来自 Bitfinex 入账；账面/服务费按 15% 平台费估算。预计明日收益是在贷毛利息合计，实际收益为扣15%后的估算，与已入账的今日实领不是同一口径。" :
       "说明：预计明日收益是在贷毛利息合计，实际收益为扣15%后的估算，与已入账的今日实领不是同一口径。");
 
+  const meta = chartMeta;
   const sum = meta.net;
   const list = document.getElementById("dayList");
   const wrap = document.getElementById("chartWrap");
@@ -578,7 +648,7 @@ function renderOverview(d, unit) {
       },
     });
     document.getElementById("chartHint").textContent =
-      `实领合计 +${fmt(sum, 2)} · ${n} 个交易日`;
+      `近 ${CHART_DAYS} 日 · 实领合计 +${fmt(sum, 2)} · ${n} 个交易日`;
   }
 
 }

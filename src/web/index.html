@@ -55,14 +55,26 @@
         <section class="panel earn-panel">
           <div class="panel-h">
             <h2>收益详情</h2>
-            <div class="chips" id="rangeChips"></div>
           </div>
           <div class="earn-cards" id="earnCards"></div>
           <div class="sec" id="chartTitle" hidden>每日实领</div>
           <div id="dayList" class="daylist" hidden></div>
           <div id="chartWrap"><canvas id="chart"></canvas></div>
           <div class="hint" id="chartHint"></div>
-          <div class="sec" style="margin-top:14px">每日收益</div>
+          <div class="earn-daily-head">
+            <div class="sec">每日收益</div>
+            <span class="earn-scope" id="earnScope">近 7 日</span>
+          </div>
+          <div class="earn-filter" id="earnFilter" role="group" aria-label="日期筛选">
+            <span class="earn-filter-lab">日期筛选</span>
+            <div class="earn-filter-row">
+              <input type="date" id="earnFrom" class="earn-date" aria-label="开始日期">
+              <span class="earn-filter-sep">至</span>
+              <input type="date" id="earnTo" class="earn-date" aria-label="结束日期">
+              <button type="button" class="linkish earn-reset" id="earnReset" onclick="resetEarnFilter()" hidden>重置</button>
+            </div>
+          </div>
+          <div class="hint earn-filter-hint" id="earnFilterHint"></div>
           <div class="earn-table-wrap">
             <table class="earn-table" id="earnTable"></table>
           </div>
