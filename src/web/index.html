@@ -50,6 +50,27 @@
           <div class="bar" id="allocBar" aria-hidden="true"></div>
         </section>
         <section class="kpis" id="kpis"></section>
+        <section class="fill-card" id="frrCard">
+          <div class="fill-h"><h2 id="frrTitle">USDT 牌价 FRR</h2><span class="tag" id="frrTag">Bitfinex 公开牌价</span></div>
+          <div class="frr-main">
+            <div class="frr-rate" id="frrRate">–</div>
+            <div class="frr-apr">年化<b id="frrApr">–</b></div>
+          </div>
+          <div class="frr-grid">
+            <div class="frr-cell"><div class="k">你的在贷加权</div><div class="v" id="frrWeighted">–</div></div>
+            <div class="frr-cell"><div class="k">相对 FRR</div><div class="v" id="frrDiff">–</div></div>
+            <div class="frr-cell"><div class="k">FRR 可借量</div><div class="v" id="frrAmount">–</div></div>
+            <div class="frr-cell"><div class="k">挂单起始</div><div class="v">跟随 FRR</div></div>
+          </div>
+          <div class="frr-note" id="frrNote"></div>
+        </section>
+        <section class="fill-card" id="posCard">
+          <div class="fill-h"><h2>在贷仓位 · 按利率</h2><span class="tag" id="posCount">–</span></div>
+          <div class="pos-wrap">
+            <table class="pos-table" id="posTable"></table>
+          </div>
+          <div class="pos-foot"><span>在贷合计</span><span id="posTotal">–</span></div>
+        </section>
       </div>
       <div>
         <section class="panel earn-panel">

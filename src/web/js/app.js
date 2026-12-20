@@ -372,6 +372,85 @@ function renderEarnFilter(rows, filtering, lo, hi) {
   }
 }
 
+function groupByRate(items) {
+  // 按日利率(保留 4 位小数)归并在贷仓位,利率从高到低
+  const map = new Map();
+  for (const p of items || []) {
+    const rate = Number(p.rate_pct) || 0;
+    const key = rate.toFixed(4);
+    if (!map.has(key)) map.set(key, { key, rate: Number(key), count: 0, amount: 0, periods: new Set() });
+    const g = map.get(key);
+    g.count += 1;
+    g.amount += Number(p.amount) || 0;
+    if (p.period != null) g.periods.add(Number(p.period));
+  }
+  return [...map.values()].sort((a, b) => b.rate - a.rate);
+}
+
+function renderMarketCards(d, unit) {
+  const items = (d.lent && d.lent.items) || [];
+  const offers = d.offers || [];
+  const available = Math.max(0, Number(d.available) || 0);
+  const lentTotal = Number(d.lent && d.lent.total) || 0;
+  const weighted = lentTotal > 0 ? Number(d.lent.weighted_rate_pct) || 0 : null;
+
+  // USDT 牌价 FRR:来自发布端写入的 data.json currencies.<ccy>.frr;缺失时显示 –
+  const frr = d.frr && typeof d.frr === 'object' ? d.frr : null;
+  const frrDaily = frr && Number(frr.daily_pct) > 0 ? Number(frr.daily_pct) : null;
+  const set = (id, html) => { const el = document.getElementById(id); if (el) el.innerHTML = html; };
+  set('frrTitle', `${esc(unit)} 牌价 FRR`);
+  set('frrRate', frrDaily != null ? `${frrDaily.toFixed(4)}%<small>/日</small>` : '–');
+  set('frrApr', frrDaily != null ? `${(frrDaily * 365).toFixed(2)}%` : '–');
+  set('frrWeighted', weighted != null ? `${weighted.toFixed(4)}%/日` : '–');
+  if (frrDaily != null && weighted != null) {
+    const diff = weighted - frrDaily;
+    const sign = diff > 0.00005 ? '+' : diff < -0.00005 ? '-' : '';
+    set('frrDiff', `${sign}${Math.abs(diff).toFixed(4)} 个百分点`);
+  } else {
+    set('frrDiff', '–');
+  }
+  const amtAvail = frr && frr.amount_available != null ? Number(frr.amount_available) : null;
+  set('frrAmount', amtAvail != null && isFinite(amtAvail) ? `${fmt(amtAvail, 0)} ${esc(unit)}` : '–');
+
+  const offerTotal = offers.reduce((s, o) => s + (Number(o.amount) || 0), 0);
+  let note;
+  if (offers.length) {
+    const rates = offers.map(o => Number(o.rate_pct) || 0).filter(x => x > 0);
+    const lo = rates.length ? Math.min(...rates) : null;
+    const hi = rates.length ? Math.max(...rates) : null;
+    const rateText = lo == null ? '' : (lo.toFixed(4) === hi.toFixed(4)
+      ? `，利率 ${lo.toFixed(4)}%/日`
+      : `，利率 ${lo.toFixed(4)}%–${hi.toFixed(4)}%/日`);
+    note = `新挂单从当时的牌价 FRR 起挂。当前挂单 ${offers.length} 笔，合计 ${fmt(offerTotal, 2)} ${unit}${rateText}；闲置 ${fmt(available, 2)} ${unit}。`;
+  } else {
+    note = `新挂单从当时的牌价 FRR 起挂。当前没有挂单，闲置 ${fmt(available, 2)} ${unit}。`;
+  }
+  if (frrDaily == null) note += ' FRR 暂未取到。';
+  set('frrNote', esc(note));
+
+  // 在贷仓位 · 按利率
+  const groups = groupByRate(items);
+  const sumAmt = items.reduce((s, p) => s + (Number(p.amount) || 0), 0);
+  const base = sumAmt > 0 ? sumAmt : lentTotal;
+  set('posCount', `${items.length} 笔`);
+  const head = '<thead><tr><th>日利率</th><th>年化</th><th>笔数</th><th>金额</th><th>天期</th><th>占比</th><th class="barcell"></th></tr></thead>';
+  const body = groups.length ? groups.map(g => {
+    const share = base > 0 ? g.amount / base * 100 : 0;
+    const periods = [...g.periods].sort((a, b) => a - b).join('/') + ' 天';
+    return `<tr>
+      <td class="rate">${g.rate.toFixed(4)}%</td>
+      <td>${(g.rate * 365).toFixed(2)}%</td>
+      <td>${g.count}</td>
+      <td>${fmt(g.amount, 2)}</td>
+      <td>${esc(periods)}</td>
+      <td>${share.toFixed(1)}%</td>
+      <td class="barcell"><div class="sharebar"><i style="width:${Math.max(0, Math.min(100, share)).toFixed(1)}%"></i></div></td>
+    </tr>`;
+  }).join('') : '<tr><td class="pos-empty" colspan="7">当前无在贷</td></tr>';
+  set('posTable', head + `<tbody>${body}</tbody>`);
+  set('posTotal', `${fmt(lentTotal || sumAmt, 2)} ${esc(unit)}`);
+}
+
 function renderOverview(d, unit) {
   const items = (d.lent && d.lent.items) || [];
   const offers = d.offers || [];
@@ -494,6 +573,7 @@ function renderOverview(d, unit) {
       <div class="range">${esc(ledgerHint)}</div>
     </div>`);
   document.getElementById("kpis").innerHTML = kpiHtml.join("");
+  renderMarketCards(d, unit);
 
   // Interest history + 收益详情
   lastEarnCtx = { d, unit };

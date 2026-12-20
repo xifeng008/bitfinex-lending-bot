@@ -42,6 +42,37 @@ MAX_LOG_CHARS = 8000
 
 
 
+def funding_ticker_frr(client: Bitfinex, symbol: str) -> dict | None:
+    """公开 ticker 的牌价 FRR 快照,供看板展示。
+
+    GET /v2/ticker/{symbol}:第 0 项是 FRR(小数日利率),与 bot.funding_frr_daily_pct
+    同口径,日利率% = FRR × 100;第 15 项是 FRR_AMOUNT_AVAILABLE(FRR 可借量)。
+    失败或 FRR <= 0 时回 None,看板显示「–」,不伪造数字。
+    """
+    try:
+        tick = client.public(f"ticker/{symbol}")
+        if not isinstance(tick, list) or not tick:
+            return None
+        frr = abs(float(tick[0]))
+        if not frr > 0:
+            return None
+        amount = None
+        if len(tick) > 15 and tick[15] is not None:
+            amount = float(tick[15])
+            if amount < 0:
+                amount = None
+    except Exception as exc:  # noqa: BLE001 — ticker 失败不影响账户快照
+        print(f"{symbol}: 取 FRR ticker 失败 — {exc}")
+        return None
+    daily_pct = frr * 100
+    return {
+        "daily_pct": daily_pct,
+        "apr_pct": daily_pct * 365,
+        "amount_available": amount,
+        "fetched_ms": int(time.time() * 1000),
+    }
+
+
 def sync_pages_assets() -> None:
     """把 src/web 前端源复制到 dashboard/(Pages 输出)。只同步静态页,绝不改 data.json。"""
     if not WEB_SRC.is_dir():
@@ -275,6 +306,9 @@ def main() -> int:
             currencies[ccy] = summary(client, ccy)
         except Exception as exc:  # noqa: BLE001
             currencies[ccy] = {"error": str(exc)}
+            continue
+        # 公开牌价 FRR:由发布端抓取写进 data.json,静态页不必跨域请求 Bitfinex
+        currencies[ccy]["frr"] = funding_ticker_frr(client, f"f{ccy}")
 
     payload = {
         "generated_ms": int(time.time() * 1000),
