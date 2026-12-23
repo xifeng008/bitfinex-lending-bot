@@ -66,7 +66,9 @@ function enrichDaily(rows) {
       fee = gross - net;
       est = true;
     }
-    return { date: r.date, net, gross: Number(gross), fee: Number(fee), fee_estimated: est, amount: net };
+    const out = { date: r.date, net, gross: Number(gross), fee: Number(fee), fee_estimated: est, amount: net };
+    if (r.parts) out.parts = r.parts; // 合并视图:各币种当日实领
+    return out;
   });
 }
 function windowMeta(daily) {
@@ -109,9 +111,12 @@ bindEarnFilter();
 function downloadEarnCsv() {
   const rows = lastEarnSeries || [];
   if (!rows.length) { alert("暂无收益明细可下载"); return; }
-  const lines = ["日期,实领收益,账面收益,服务费,费用是否估算"];
+  const split = rows.some(r => r.parts) ? earnSplitKeys(rows) : [];
+  const lines = [["日期", "实领收益", "账面收益", "服务费", "费用是否估算", ...split.map(k => displayCcy(k) + "实领")].join(",")];
   for (const r of rows) {
-    lines.push([r.date, r.net, r.gross, r.fee, r.fee_estimated ? "是" : "否"].join(","));
+    const cells = [r.date, r.net, r.gross, r.fee, r.fee_estimated ? "是" : "否"];
+    for (const k of split) cells.push((r.parts && r.parts[k]) || 0);
+    lines.push(cells.join(","));
   }
   const blob = new Blob(["\ufeff" + lines.join("\n")], { type: "text/csv;charset=utf-8" });
   const a = document.createElement("a");
@@ -249,13 +254,13 @@ function groupLoans(items) {
   const map = new Map();
   for (const p of items || []) {
     const rate = Number(p.rate_pct) || 0;
-    const key = [p.period, rate.toFixed(8), p.used ? 1 : 0, fmt(p.amount, 2)].join("|");
+    const key = [p.period, rate.toFixed(8), p.used ? 1 : 0, fmt(p.amount, 2), p._ccy || ""].join("|");
     if (!map.has(key)) {
       map.set(key, {
         count: 0, amountEach: Number(p.amount) || 0, total: 0,
         rate_pct: rate, apr_pct: Number(p.apr_pct) || rate * 365,
         period: p.period, used: !!p.used,
-        opened_ms: p.opened_ms, expires_ms: p.expires_ms,
+        opened_ms: p.opened_ms, expires_ms: p.expires_ms, _ccy: p._ccy || "",
       });
     }
     const g = map.get(key);
@@ -378,13 +383,145 @@ function groupByRate(items) {
   for (const p of items || []) {
     const rate = Number(p.rate_pct) || 0;
     const key = rate.toFixed(4);
-    if (!map.has(key)) map.set(key, { key, rate: Number(key), count: 0, amount: 0, periods: new Set() });
+    if (!map.has(key)) map.set(key, { key, rate: Number(key), count: 0, amount: 0, periods: new Set(), ccys: new Set() });
     const g = map.get(key);
     g.count += 1;
     g.amount += Number(p.amount) || 0;
     if (p.period != null) g.periods.add(Number(p.period));
+    if (p._ccy) g.ccys.add(p._ccy);
   }
   return [...map.values()].sort((a, b) => b.rate - a.rate);
+}
+
+
+// ===== 合并视图:「全部 (USDT+USD)」 =====
+// USDT 与 USD 都按 1:1 美元计价,合并视图金额单位显示 USD。
+const ALL_KEY = "ALL";
+const ALL_UNIT = "USD";
+const CCY_ORDER = ["UST", "USD"];
+function orderCcys(keys) {
+  return keys.slice().sort((a, b) => {
+    const ia = CCY_ORDER.indexOf(a), ib = CCY_ORDER.indexOf(b);
+    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.localeCompare(b);
+  });
+}
+function usableCcys() {
+  const all = (payload && payload.currencies) || {};
+  return orderCcys(Object.keys(all).filter(k => all[k] && typeof all[k] === "object" && !all[k].error));
+}
+function ccyTag(ccy) {
+  if (!ccy) return "";
+  return `<span class="ccy-tag ${ccy === "USD" ? "usd" : "ust"}">${esc(displayCcy(ccy))}</span>`;
+}
+function earnSplitKeys(rows) {
+  const set = new Set();
+  for (const r of rows || []) for (const k of Object.keys(r.parts || {})) set.add(k);
+  return orderCcys([...set]);
+}
+function combineCurrencies(keys) {
+  const num = x => Number(x) || 0;
+  const parts = keys.map(k => ({ key: k, d: payload.currencies[k] }));
+  const items = [], offers = [];
+  let balance = 0, available = 0, lentTotal = 0, weightedSum = 0;
+  const sums = { today: 0, d7: 0, d30: 0, window_total: 0, net_total: 0, gross_total: 0, fee_total: 0 };
+  const byDate = new Map();
+  let feeNote = "", feeEstimated = false;
+  for (const { key, d } of parts) {
+    balance += num(d.balance);
+    available += Math.max(0, num(d.available));
+    const lent = d.lent || {};
+    let lt = num(lent.total);
+    const its = lent.items || [];
+    if (!lt && its.length) lt = its.reduce((s, p) => s + num(p.amount), 0);
+    let wr = num(lent.weighted_rate_pct);
+    if (!wr && lt) wr = its.reduce((s, p) => s + num(p.amount) * num(p.rate_pct), 0) / lt;
+    lentTotal += lt;
+    weightedSum += wr * lt;
+    for (const p of its) items.push({ ...p, _ccy: key });
+    for (const o of d.offers || []) offers.push({ ...o, _ccy: key });
+    const e = d.earnings || {};
+    const meta = windowMeta(e.daily || []);
+    sums.today += num(e.today);
+    sums.d7 += num(e.d7);
+    sums.d30 += num(e.d30);
+    const net = e.net_total != null ? num(e.net_total) : (e.window_total != null ? num(e.window_total) : meta.net);
+    sums.net_total += net;
+    sums.window_total += e.window_total != null ? num(e.window_total) : net;
+    sums.gross_total += e.gross_total != null ? num(e.gross_total) : net / 0.85;
+    sums.fee_total += e.fee_total != null ? num(e.fee_total) : (e.gross_total != null ? num(e.gross_total) : net / 0.85) - net;
+    if ((e.fee_mode || "").startsWith("estimated") || e.gross_total == null || meta.estimated) feeEstimated = true;
+    if (!feeNote && e.fee_note) feeNote = e.fee_note;
+    for (const r of meta.rows) {
+      const cur = byDate.get(r.date) || { date: r.date, net: 0, gross: 0, fee: 0, amount: 0, fee_estimated: false, parts: {} };
+      cur.net += r.net; cur.gross += r.gross; cur.fee += r.fee; cur.amount += r.net;
+      cur.fee_estimated = cur.fee_estimated || r.fee_estimated;
+      cur.parts[key] = (cur.parts[key] || 0) + r.net;
+      byDate.set(r.date, cur);
+    }
+  }
+  items.sort((a, b) => (num(b.rate_pct) - num(a.rate_pct)));
+  const daily = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+  const weighted = lentTotal > 0 ? weightedSum / lentTotal : 0;
+  // 窗口天数:各币种里记录天数最多的那个(同一天多币种只算一天)
+  const windowDays = Math.max(daily.length, ...parts.map(({ d }) => num((d.earnings || {}).window_days)));
+  return {
+    _all: true,
+    _keys: keys,
+    _parts: parts.map(({ key, d }) => ({
+      key, balance: num(d.balance), available: Math.max(0, num(d.available)),
+      lent: num(d.lent && d.lent.total),
+      offers: (d.offers || []).reduce((s, o) => s + num(o.amount), 0),
+      weighted: num(d.lent && d.lent.total) > 0 ? num(d.lent.weighted_rate_pct) : null,
+      frr: d.frr && typeof d.frr === "object" ? d.frr : null,
+      offerList: d.offers || [],
+    })),
+    currency: ALL_UNIT,
+    balance, available,
+    lent: { total: lentTotal, weighted_rate_pct: weighted, apr_pct: weighted * 365, items },
+    offers,
+    earnings: {
+      ...sums,
+      fee_mode: feeEstimated ? "estimated_15pct" : "",
+      fee_note: feeNote,
+      window_days: windowDays,
+      window_apr_pct: lentTotal && windowDays ? (sums.net_total / windowDays) * 365 / lentTotal * 100 : 0,
+      daily,
+    },
+  };
+}
+function diffText(weighted, frrDaily) {
+  if (frrDaily == null || weighted == null) return "–";
+  const diff = weighted - frrDaily;
+  const sign = diff > 0.00005 ? "+" : diff < -0.00005 ? "-" : "";
+  return `${sign}${Math.abs(diff).toFixed(4)} 个百分点`;
+}
+function renderFrrCompare(d) {
+  const card = document.getElementById("frrCard");
+  const box = document.getElementById("frrCompare");
+  if (!card || !box) return;
+  const isAll = !!d._all;
+  card.classList.toggle("all-mode", isAll);
+  box.hidden = !isAll;
+  if (!isAll) { box.innerHTML = ""; return; }
+  box.innerHTML = `<div class="frr-cmp-grid">` + d._parts.map(p => {
+    const name = displayCcy(p.key);
+    const frrDaily = p.frr && Number(p.frr.daily_pct) > 0 ? Number(p.frr.daily_pct) : null;
+    const amt = p.frr && p.frr.amount_available != null ? Number(p.frr.amount_available) : null;
+    const offers = p.offerList || [];
+    const offerTotal = offers.reduce((s, o) => s + (Number(o.amount) || 0), 0);
+    return `<div class="frr-cmp">
+      <div class="frr-cmp-h">${ccyTag(p.key)}<span>${esc(name)} FRR</span></div>
+      <div class="frr-cmp-rate">${frrDaily != null ? `${frrDaily.toFixed(4)}%<small>/日</small>` : "–"}</div>
+      <div class="frr-cmp-apr">年化 <b>${frrDaily != null ? (frrDaily * 365).toFixed(2) + "%" : "–"}</b></div>
+      <dl class="frr-cmp-rows">
+        <div><dt>在贷加权</dt><dd>${p.weighted != null ? p.weighted.toFixed(4) + "%/日" : "–"}</dd></div>
+        <div><dt>相对 FRR</dt><dd>${diffText(p.weighted, frrDaily)}</dd></div>
+        <div><dt>在贷金额</dt><dd>${fmt(p.lent, 2)}</dd></div>
+        <div><dt>挂单 / 闲置</dt><dd>${fmt(offerTotal, 0)} / ${fmt(p.available, 0)}</dd></div>
+        <div><dt>FRR 可借量</dt><dd>${amt != null && isFinite(amt) ? fmt(amt, 0) : "–"}</dd></div>
+      </dl>
+    </div>`;
+  }).join("") + `</div>`;
 }
 
 function renderMarketCards(d, unit) {
@@ -398,6 +535,14 @@ function renderMarketCards(d, unit) {
   const frr = d.frr && typeof d.frr === 'object' ? d.frr : null;
   const frrDaily = frr && Number(frr.daily_pct) > 0 ? Number(frr.daily_pct) : null;
   const set = (id, html) => { const el = document.getElementById(id); if (el) el.innerHTML = html; };
+  renderFrrCompare(d);
+  if (d._all) {
+    set('frrTitle', '牌价 FRR 对比');
+    set('frrNote', esc('新挂单从各自币种当时的牌价 FRR 起挂。' + d._parts.map(p => {
+      const n = (p.offerList || []).length;
+      return `${displayCcy(p.key)} 挂单 ${n} 笔、闲置 ${fmt(p.available, 2)}`;
+    }).join('；') + '。' + (d._parts.some(p => !(p.frr && Number(p.frr.daily_pct) > 0)) ? ' 部分币种 FRR 暂未取到。' : '')));
+  } else {
   set('frrTitle', `${esc(unit)} 牌价 FRR`);
   set('frrRate', frrDaily != null ? `${frrDaily.toFixed(4)}%<small>/日</small>` : '–');
   set('frrApr', frrDaily != null ? `${(frrDaily * 365).toFixed(2)}%` : '–');
@@ -427,12 +572,13 @@ function renderMarketCards(d, unit) {
   }
   if (frrDaily == null) note += ' FRR 暂未取到。';
   set('frrNote', esc(note));
+  }
 
   // 在贷仓位 · 按利率
   const groups = groupByRate(items);
   const sumAmt = items.reduce((s, p) => s + (Number(p.amount) || 0), 0);
   const base = sumAmt > 0 ? sumAmt : lentTotal;
-  set('posCount', `${items.length} 笔`);
+  set('posCount', d._all ? `${items.length} 笔 · ${d._keys.map(displayCcy).join("+")}` : `${items.length} 笔`);
   const head = '<thead><tr><th>日利率</th><th>年化</th><th>笔数</th><th>金额</th><th>天期</th><th>占比</th><th class="barcell"></th></tr></thead>';
   const body = groups.length ? groups.map(g => {
     const share = base > 0 ? g.amount / base * 100 : 0;
@@ -441,7 +587,7 @@ function renderMarketCards(d, unit) {
       <td class="rate">${g.rate.toFixed(4)}%</td>
       <td>${(g.rate * 365).toFixed(2)}%</td>
       <td>${g.count}</td>
-      <td>${fmt(g.amount, 2)}</td>
+      <td>${fmt(g.amount, 2)}${d._all ? `<div class="ccy-sub">${orderCcys([...g.ccys]).map(ccyTag).join("")}</div>` : ""}</td>
       <td>${esc(periods)}</td>
       <td>${share.toFixed(1)}%</td>
       <td class="barcell"><div class="sharebar"><i style="width:${Math.max(0, Math.min(100, share)).toFixed(1)}%"></i></div></td>
@@ -464,12 +610,18 @@ function renderOverview(d, unit) {
   const tomorrow = items.reduce((s, p) => s + (Number(p.amount) || 0) * (Number(p.rate_pct) || 0) / 100, 0);
   const yAmt = yesterdayAmount(d.earnings.daily);
 
-  document.getElementById("heroCcy").textContent = unit;
+  document.getElementById("heroCcy").textContent = d._all ? d._keys.map(displayCcy).join(" + ") : unit;
   document.getElementById("heroTotal").innerHTML =
     `${fmt(balance, 2)}<span class="balance-unit" id="heroUnit">${esc(unit)}</span>`;
   document.getElementById("heroSub").innerHTML =
     `今日实领 <strong>+${fmt(today, 2)} ${esc(unit)}</strong>` +
     (yAmt != null ? ` · 昨日 +${fmt(yAmt, 2)}` : "");
+  const splitEl = document.getElementById("heroSplit");
+  if (splitEl) {
+    splitEl.hidden = !d._all;
+    splitEl.innerHTML = d._all ? d._parts.map(p =>
+      `<span><i>${esc(displayCcy(p.key))}</i> ${fmt(p.balance, 2)}</span>`).join('<b>·</b>') : "";
+  }
   document.getElementById("heroShare").textContent =
     lentTotal > 0 ? `已放贷 ${fmt(pct(lentTotal), 0)}%` : "暂无放贷";
 
@@ -612,16 +764,21 @@ function renderOverview(d, unit) {
     </div>`).join("");
 
   const table = document.getElementById("earnTable");
+  table.classList.toggle("earn-split", !!d._all);
+  const splitKeys = d._all ? earnSplitKeys(allMeta.rows) : [];
+  const splitHead = splitKeys.map(k => `<th>${esc(displayCcy(k))}</th>`).join("");
+  const splitCells = r => splitKeys.map(k => `<td>${r.parts && r.parts[k] ? "+" + fmt(r.parts[k], 4) : "–"}</td>`).join("");
+  const cols = 4 + splitKeys.length;
   if (!allMeta.rows.length) {
     table.innerHTML = '<tr><td class="empty" style="border:0">暂无每日收益</td></tr>';
   } else if (!lastEarnSeries.length) {
     table.innerHTML = '<tr><th>日期</th><th>实领收益</th><th>账面收益</th><th>服务费</th></tr>' +
-      '<tr><td class="empty earn-empty" colspan="4">所选日期范围内没有收益记录，换个日期试试，或点「重置」回到近 7 日</td></tr>';
+      `<tr><td class="empty earn-empty" colspan="${cols}">所选日期范围内没有收益记录，换个日期试试，或点「重置」回到近 7 日</td></tr>`;
   } else {
-    table.innerHTML = `<tr><th>日期</th><th>实领收益</th><th>账面收益</th><th>服务费</th></tr>` +
+    table.innerHTML = `<tr><th>日期</th><th>${splitKeys.length ? "合计实领" : "实领收益"}</th><th>账面收益</th><th>服务费</th></tr>` +
       lastEarnSeries.map(r => `<tr>
         <td>${esc(r.date)}</td>
-        <td>+${fmt(r.net, 4)}</td>
+        <td>+${fmt(r.net, 4)}${splitKeys.length ? `<div class="earn-sub">${splitKeys.map(k => `<span>${esc(displayCcy(k))} ${r.parts && r.parts[k] ? "+" + fmt(r.parts[k], 4) : "–"}</span>`).join("")}</div>` : ""}</td>
         <td>+${fmt(r.gross, 4)}</td>
         <td>${fmt(r.fee, 4)}${r.fee_estimated ? " ·估" : ""}</td>
       </tr>`).join("");
@@ -757,8 +914,8 @@ function renderDetail(d, unit) {
       <summary>
         <div class="loan-head">
           <div>
-            <div class="loan-count">${g.count} 笔</div>
-            <div class="loan-each">每笔 ${fmt(g.amountEach, 2)} ${esc(unit)}</div>
+            <div class="loan-count">${g.count} 笔${g._ccy ? " " + ccyTag(g._ccy) : ""}</div>
+            <div class="loan-each">每笔 ${fmt(g.amountEach, 2)} ${esc(g._ccy ? displayCcy(g._ccy) : unit)}</div>
           </div>
           <div class="loan-total">${fmt(g.total, 2)}</div>
         </div>
@@ -786,8 +943,9 @@ function renderDetail(d, unit) {
   }).join("") : '<div class="empty">目前没有放贷中部位</div>';
 
   document.getElementById("lentTable").innerHTML = table(
-    ["状态", "金额", "日利率", "年化", "天数", "开始", "到期"],
+    [...(d._all ? ["币种"] : []), "状态", "金额", "日利率", "年化", "天数", "开始", "到期"],
     items.map(p => [
+      ...(d._all ? [ccyTag(p._ccy)] : []),
       p.used ? '<span class="tag">生息中</span>' : '<span class="tag mute">已提供</span>',
       fmt(p.amount, 2), fmt(p.rate_pct, 4) + "%", fmt(p.apr_pct, 1) + "%（实际 " + fmt(p.apr_pct * 0.85, 1) + "%）",
       p.period, ts(p.opened_ms), ts(p.expires_ms),
@@ -797,10 +955,10 @@ function renderDetail(d, unit) {
     <div class="offer-card">
       <div class="offer-head">
         <div>
-          <div class="loan-count">挂单</div>
+          <div class="loan-count">挂单${o._ccy ? " " + ccyTag(o._ccy) : ""}</div>
           <div class="loan-each">${esc(ts(o.created_ms))}</div>
         </div>
-        <div class="offer-amt">${fmt(o.amount, 2)} ${esc(unit)}</div>
+        <div class="offer-amt">${fmt(o.amount, 2)} ${esc(o._ccy ? displayCcy(o._ccy) : unit)}</div>
       </div>
       <div class="offer-grid">
         <div><span>日息</span><b>${fmt(o.rate_pct, 4)}%</b><i>实领 ${fmt(o.rate_pct * 0.85, 4)}%</i></div>
@@ -821,21 +979,38 @@ function renderDetail(d, unit) {
   renderDetailRuns();
 }
 
+let ccyChoice = ""; // 用户手动选过的币种;为空时多币种默认「全部」
 function render() {
   const sel = document.getElementById("ccy");
-  const currencies = Object.keys(payload.currencies || {});
-  const prev = sel.value;
-  sel.innerHTML = currencies.map(c => `<option value="${esc(c)}">${esc(displayCcy(c))}</option>`).join("");
-  if (currencies.includes(prev)) sel.value = prev;
+  const currencies = orderCcys(Object.keys(payload.currencies || {}));
+  const usable = usableCcys();
+  const multi = usable.length >= 2;
+  const prev = ccyChoice || sel.value;
+  sel.innerHTML = (multi ? `<option value="${ALL_KEY}">全部 (${esc(usable.map(displayCcy).join("+"))})</option>` : "") +
+    currencies.map(c => `<option value="${esc(c)}">${esc(displayCcy(c))}</option>`).join("");
+  if (prev === ALL_KEY && multi) sel.value = ALL_KEY;
+  else if (prev && currencies.includes(prev)) sel.value = prev;
+  else if (multi) sel.value = ALL_KEY;
   else if (currencies.includes("UST")) sel.value = "UST";
   else if (currencies[0]) sel.value = currencies[0];
-  sel.onchange = render;
+  sel.onchange = () => { ccyChoice = sel.value; render(); };
 
   const ccyKey = sel.value || currencies[0];
-  const d = payload.currencies[ccyKey];
-  const unit = displayCcy((d && d.currency) || ccyKey || "");
   const err = document.getElementById("error");
-  if (d && d.error) { err.textContent = "此币种数据读取失败：" + d.error; err.classList.add("show"); }
+  let d, unit;
+  if (ccyKey === ALL_KEY && multi) {
+    d = combineCurrencies(usable);
+    unit = ALL_UNIT;
+    const failed = currencies.filter(c => payload.currencies[c] && payload.currencies[c].error);
+    if (failed.length) {
+      err.textContent = failed.map(c => `${displayCcy(c)} 数据读取失败：${payload.currencies[c].error}`).join("；") + "（合计未包含该币种）";
+      err.classList.add("show");
+    }
+  } else {
+    d = payload.currencies[ccyKey];
+    unit = displayCcy((d && d.currency) || ccyKey || "");
+    if (d && d.error) { err.textContent = "此币种数据读取失败：" + d.error; err.classList.add("show"); }
+  }
 
   if (d && !d.error) {
     renderOverview(d, unit);

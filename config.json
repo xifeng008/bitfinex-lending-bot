@@ -1,11 +1,11 @@
 {
-  "_說明": "所有利率单位都是「每日利率 %」。最高/起始挂价跟随公开 ticker FRR:GET /v2/ticker/fUST 第一项为 FRR(小数日利率),日利率%=FRR×100(例 0.0003335→0.03335%/日→年化约 12.17%),且不低于 min_daily_rate_pct。preferred_daily_rate_pct 仅作 FRR 取不到时的后备。卖不出去时每 rate_step_minutes(120=2 小时)降 rate_step_pct(0.001) 一档,降到 min_daily_rate_pct=0.026 停住;已在 0.026 且超过 floor_hold_minutes(1440=24 小时,从到达 0.026 起算)仍未成交,再降一档到 absolute_min_daily_rate_pct=0.025;绝不低于 0.025,不会再出现 0.013。单笔约 max_offer_size=500(num_ladder_steps=1);天期按挂单自身日利率分档:>=0.03%/日→30 天,0.024~0.03%(不含 0.03)→7 天,<0.024→2 天。零头并单门槛 min_dust_consolidate_size=5:可用余额低于 5 的取整残留永不撤单重挂,避免把已降价挂单打回 FRR。UST 启用,USD 关闭。已使用的贷款不动。",
+  "_說明": "所有利率单位都是「每日利率 %」。最高/起始挂价跟随公开 ticker FRR:GET /v2/ticker/fUST 第一项为 FRR(小数日利率),日利率%=FRR×100(例 0.0003335→0.03335%/日→年化约 12.17%),且不低于 min_daily_rate_pct。preferred_daily_rate_pct 仅作 FRR 取不到时的后备。卖不出去时每 rate_step_minutes(120=2 小时)降 rate_step_pct(0.001) 一档,降到 min_daily_rate_pct=0.026 停住;已在 0.026 且超过 floor_hold_minutes(1440=24 小时,从到达 0.026 起算)仍未成交,再降一档到 absolute_min_daily_rate_pct=0.025;绝不低于 0.025,不会再出现 0.013。单笔约 max_offer_size=500(num_ladder_steps=1);天期按挂单自身日利率分档:>=0.03%/日→30 天,0.024~0.03%(不含 0.03)→7 天,<0.024→2 天。零头并单门槛 min_dust_consolidate_size=5:可用余额低于 5 的取整残留永不撤单重挂,避免把已降价挂单打回 FRR。UST、USD 均启用。已使用的贷款不动。",
   "paused": false,
   "loop_interval_seconds": 60,
   "publish_every_minutes": 2,
   "currencies": {
     "USD": {
-      "enabled": false,
+      "enabled": true,
       "min_offer_size": 150,
       "max_offer_size": 500,
       "num_ladder_steps": 1,

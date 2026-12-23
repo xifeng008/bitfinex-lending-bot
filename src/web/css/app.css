@@ -699,3 +699,59 @@
   .fill-card { margin-top: 16px; padding: 18px 18px 16px; border-radius: 22px; }
   .pos-table .barcell { width: 72px; }
 }
+
+/* ===== 合并视图「全部 (USDT+USD)」 ===== */
+.hero-split {
+  margin-top: 6px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  color: #9bb0a3; font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums;
+}
+.hero-split[hidden] { display: none; }
+.hero-split i { font-style: normal; color: #cfe6d6; font-weight: 800; margin-right: 3px; }
+.hero-split b { color: #5f7a6a; font-weight: 600; }
+#frrCard.all-mode .frr-main, #frrCard.all-mode .frr-grid { display: none; }
+.frr-compare[hidden] { display: none; }
+.frr-cmp-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.frr-cmp {
+  background: #0c1410; border: 1px solid #1c3026; border-radius: 14px; padding: 11px 12px; min-width: 0;
+}
+.frr-cmp-h { display: flex; align-items: center; gap: 6px; color: #cfe6d6; font-size: 12.5px; font-weight: 700; }
+.frr-cmp-rate {
+  margin-top: 8px; font-size: 24px; font-weight: 800; letter-spacing: -.02em; color: #7dffb1;
+  font-variant-numeric: tabular-nums; line-height: 1; white-space: nowrap;
+}
+.frr-cmp-rate small { font-size: 12px; font-weight: 600; color: #9bb8a6; margin-left: 3px; letter-spacing: 0; }
+.frr-cmp-apr { margin-top: 5px; color: #9bb8a6; font-size: 12px; }
+.frr-cmp-apr b { color: #e7f6ec; font-variant-numeric: tabular-nums; }
+.frr-cmp-rows { margin: 9px 0 0; display: grid; gap: 4px; }
+.frr-cmp-rows > div { display: flex; justify-content: space-between; gap: 6px; align-items: baseline; min-width: 0; }
+.frr-cmp-rows dt { color: #8aa394; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.frr-cmp-rows dd {
+  margin: 0; font-weight: 700; font-size: 12.5px; font-variant-numeric: tabular-nums;
+  text-align: right; overflow-wrap: anywhere;
+}
+.ccy-tag {
+  display: inline-block; font-size: 10.5px; font-weight: 800; line-height: 1; padding: 3px 6px;
+  border-radius: 999px; border: 1px solid #2a4a38; color: #9ff0bd; background: rgba(74,222,128,.08);
+  vertical-align: middle; white-space: nowrap;
+}
+.ccy-tag.usd { color: #9fd3ff; border-color: #2a4258; background: rgba(96,165,250,.10); }
+.ccy-tag + .ccy-tag { margin-left: 3px; }
+.pos-table td.ccycell { white-space: nowrap; }
+@media (max-width: 420px) {
+  .frr-cmp { padding: 9px 9px; }
+  .frr-cmp-rate { font-size: 19px; }
+  .frr-cmp-rows dt { font-size: 11px; }
+  .frr-cmp-rows dd { font-size: 11.5px; }
+  .frr-cmp-rows > div { flex-direction: column; gap: 1px; }
+  .frr-cmp-rows dd { text-align: left; }
+}
+.ccy-sub { margin-top: 3px; line-height: 1; }
+.ccy-sub .ccy-tag { font-size: 9.5px; padding: 2px 5px; }
+.earn-sub { margin-top: 2px; font-size: 11px; font-weight: 600; color: #8aa394; white-space: nowrap; }
+.earn-sub span { display: block; white-space: nowrap; }
+@media (max-width: 560px) {
+  /* 合并视图:每日收益表在手机上收窄内边距,合计 + 各币种拆分都能完整显示 */
+  .earn-table.earn-split { min-width: 0; }
+  .earn-table.earn-split th, .earn-table.earn-split td { padding-left: 6px; padding-right: 6px; }
+  .earn-table.earn-split td:first-child { white-space: nowrap; }
+}
