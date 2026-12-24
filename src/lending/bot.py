@@ -104,7 +104,7 @@ def load_pricing_market(client: Bitfinex, symbol: str, cfg: dict
                        ) -> tuple[dict[int, list[float]] | None, dict, list, list]:
     """取最近 band_hours 小时成交,以及最长天期订单簿(放贷 bid + 借款 ask)。
 
-    成交取不到时回传 (None, {}, [], []),由呼叫端沿用缓存并跳过重挂;
+    成交取不到时回传 (None, {}, [], []),由呼叫端沿用缓存;既有挂单仍按时间阶梯降价,
     绝不用订单簿单独把挂单砸到廉价档。订单簿只在成交成功时用来把清算价
     封顶在现时最佳放贷 bid,避免挂在簿上方没人买。
     """
@@ -455,11 +455,11 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
     dest = destination_rate(clearing, cfg)
     clearing_by_market = {MAX_PERIOD_DAYS: clearing} if clearing is not None else {}
     if bands_mode == "cached":
-        log(f"{currency}: 成交纪录暂时取不到,沿用进程内上一份成交带定价;"
-            f"本轮不重挂既有挂单,等成交 API 恢复再开")
+        log(f"{currency}: 近 1 小时无可用成交(或成交取不到),沿用进程内上一份成交带;"
+            f"既有挂单仍按时间阶梯降价,不用清算价/订单簿定价")
     elif bands_mode == "none":
-        log(f"{currency}: 成交纪录取不到且尚无成交带缓存,"
-            f"本轮跳过重挂与依行情挂新单(不退回订单簿)")
+        log(f"{currency}: 近 1 小时无可用成交(或成交取不到)且尚无成交带缓存;"
+            f"既有挂单仍按时间阶梯降价,不用清算价/订单簿定价(不退回订单簿)")
     if verbose and (any(bands.values()) or clearing is not None):
         src = "即时" if bands_mode == "fresh" else "缓存"
         desc = ", ".join(
@@ -474,12 +474,14 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
 
     # 1. 既有挂单:依年龄递减目标价,偏高就撤单重挂(新单继承年龄);
     #    长天期闲置超过 switch_to_short_after_minutes 则改挂短天期回收。
-    #    成交 API 失败时不做向下重挂,避免把挂单砸到订单簿最低价。
+    #    近 1 小时无 30 天期成交(bands_mode 为 cached/none)时,清算价与最佳 bid 为 None,
+    #    既有挂单仍按时间阶梯降价(每 2 小时 0.001,下限 0.026,满 24h 到 0.025),
+    #    绝不退回订单簿定价。
     #    市场切换与利率重挂共用一次 cancel/submit,避免双撤。
     tol = float(cfg.get("reprice_tolerance_pct", 0.5)) / 100
     normal_floor = float(cfg.get("min_daily_rate_pct", 0.0))
     repriced: set[int] = set()
-    for offer in (offers if bands_mode == "fresh" else []):
+    for offer in offers:
         oid = int(offer[O_ID])
         rate_now = float(offer[O_RATE]) * 100
         try:
@@ -511,8 +513,12 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
             OFFER_AT_FLOOR_SINCE.pop(oid, None)
             floor_since = None
             floor_idle_min = 0.0
-        switch = should_switch_to_short(age_min, market, bands, cfg)
-        restore_to = restore_long_market(market, bands, cfg)
+        # 市场切换依赖成交带;非 fresh(cached/none)时只做时间阶梯降价,不因缓存带改市场
+        if bands_mode == "fresh":
+            switch = should_switch_to_short(age_min, market, bands, cfg)
+            restore_to = restore_long_market(market, bands, cfg)
+        else:
+            switch, restore_to = False, None
         if switch:
             short = short_market(bands)
             if short is None:

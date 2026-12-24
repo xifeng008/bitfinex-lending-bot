@@ -232,8 +232,8 @@ def choose_pricing_bands(
 
     回传 (bands, mode):
       - fresh: 本轮成交 API 成功,可依年龄递减重挂
-      - cached: 成交暂时取不到,沿用进程内上一份;本轮不重挂既有挂单
-      - none: 既无新资料也无缓存;本轮不重挂、也不依行情挂新单
+      - cached: 成交暂时取不到,沿用进程内上一份;既有挂单仍按时间阶梯降价
+      - none: 既无新资料也无缓存;既有挂单仍按时间阶梯降价,不依行情/订单簿定价
     刻意没有订单簿退回路径。
     """
     if fresh is not None and any(fresh.values()):
