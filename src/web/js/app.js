@@ -8,10 +8,10 @@ let posMatFilter = null; // null | 3 | 7 | 30
 let posSort = { key: "rate", dir: "desc" }; // "rate" | "amount" | "days"
 const expandedPosGroups = new Set();
 let lastPosCtx = null;
-let mobileTab = "overview"; // "overview" | "positions" | "earnings"
+let mobileTab = "overview"; // "overview" | "positions" | "earnings" | "frr"
 try {
   const savedMTab = sessionStorage.getItem("leaf_mtab");
-  if (savedMTab === "overview" || savedMTab === "positions" || savedMTab === "earnings") mobileTab = savedMTab;
+  if (["overview", "positions", "earnings", "frr"].includes(savedMTab)) mobileTab = savedMTab;
 } catch (_) {}
 let privacyMode = false;
 let themeMode = "dark";
@@ -591,6 +591,7 @@ function renderMaturityStrip(hostId, items, total) {
 }
 
 // ===== 合并视图:「全部 (USDT+USD)」 =====
+const STRATEGY_NOTE = "新挂单起挂价 = max(累计卖盘深度价, FRR, 0.020%/日)，USDT 看卖盘累计 8 万、USD 看卖盘累计 80 万；未成交时每小时降 0.0007%/日，降到深度价即停，绝不低于 0.020%/日。";
 const ALL_KEY = "ALL";
 const ALL_UNIT = "USD";
 const CCY_ORDER = ["UST", "USD"];
@@ -739,7 +740,7 @@ function renderMarketCards(d, unit) {
   if (d._all) {
     set("frrTitle", "牌价 FRR 对比");
     if (gaugeEl) { gaugeEl.hidden = true; gaugeEl.innerHTML = ""; }
-    set("frrNote", esc("新挂单从各自币种当时的牌价 FRR 起挂。" + d._parts.map(p => {
+    set("frrNote", esc(STRATEGY_NOTE + d._parts.map(p => {
       const n = (p.offerList || []).length;
       return `${displayCcy(p.key)} 挂单 ${n} 笔、闲置 ${maskAmt(p.available, 2)}`;
     }).join("；") + "。" + (d._parts.some(p => !(p.frr && Number(p.frr.daily_pct) > 0)) ? " 部分币种 FRR 暂未取到。" : "")));
@@ -786,9 +787,9 @@ function renderMarketCards(d, unit) {
       const rateText = lo == null ? "" : (lo.toFixed(4) === hi.toFixed(4)
         ? `，利率 ${lo.toFixed(4)}%/日`
         : `，利率 ${lo.toFixed(4)}%–${hi.toFixed(4)}%/日`);
-      note = `新挂单从当时的牌价 FRR 起挂。当前挂单 ${offers.length} 笔，合计 ${maskAmt(offerTotal, 2)} ${unit}${rateText}；闲置 ${maskAmt(available, 2)} ${unit}。`;
+      note = `${STRATEGY_NOTE}当前挂单 ${offers.length} 笔，合计 ${maskAmt(offerTotal, 2)} ${unit}${rateText}；闲置 ${maskAmt(available, 2)} ${unit}。`;
     } else {
-      note = `新挂单从当时的牌价 FRR 起挂。当前没有挂单，闲置 ${maskAmt(available, 2)} ${unit}。`;
+      note = `${STRATEGY_NOTE}当前没有挂单，闲置 ${maskAmt(available, 2)} ${unit}。`;
     }
     if (frrDaily == null) note += " FRR 暂未取到。";
     set("frrNote", esc(note));
