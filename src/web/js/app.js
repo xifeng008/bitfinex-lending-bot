@@ -8,10 +8,10 @@ let posMatFilter = null; // null | 3 | 7 | 30
 let posSort = { key: "rate", dir: "desc" }; // "rate" | "amount" | "days"
 const expandedPosGroups = new Set();
 let lastPosCtx = null;
-let mobileTab = "overview"; // "overview" | "positions" | "earnings" | "frr"
+let mobileTab = "overview"; // "overview" | "positions" | "earnings"
 try {
   const savedMTab = sessionStorage.getItem("leaf_mtab");
-  if (["overview", "positions", "earnings", "frr"].includes(savedMTab)) mobileTab = savedMTab;
+  if (savedMTab === "overview" || savedMTab === "positions" || savedMTab === "earnings") mobileTab = savedMTab;
 } catch (_) {}
 let privacyMode = false;
 let themeMode = "dark";
@@ -591,7 +591,7 @@ function renderMaturityStrip(hostId, items, total) {
 }
 
 // ===== 合并视图:「全部 (USDT+USD)」 =====
-const STRATEGY_NOTE = "新挂单起挂价 = max(累计卖盘深度价, FRR, 0.020%/日)，USDT 看卖盘累计 8 万、USD 看卖盘累计 80 万；未成交时每小时降 0.0007%/日，降到深度价即停，绝不低于 0.020%/日。";
+const STRATEGY_NOTE = "新挂单起挂价 = max(累计卖盘深度价, FRR, 0.020%/日)，USDT 看卖盘累计 8 万、USD 看卖盘累计 80 万；未成交时每小时降 0.0007%/日，降到深度价即停，绝不低于 0.020%/日；天期按挂单利率分 2 / 4 / 30 / 60 / 120 天；已撮合的贷款不做收回。";
 const ALL_KEY = "ALL";
 const ALL_UNIT = "USD";
 const CCY_ORDER = ["UST", "USD"];

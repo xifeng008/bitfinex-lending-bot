@@ -139,10 +139,10 @@ body.loading .balance::after {
 .top-main { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
 .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
 
-/* ===== Top 4-Module Pill Navigation (PC & Mobile) ===== */
+/* ===== Top 3-Module Pill Navigation (PC & Mobile) ===== */
 .mod-nav {
   order: 3; flex: 1 0 100%;
-  display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px;
+  display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px;
   padding: 4px; border-radius: 999px;
   background: var(--surface); border: 1px solid var(--line);
   box-shadow: inset 0 1px 0 var(--highlight);
@@ -697,8 +697,7 @@ footer { max-width: 600px; margin: 18px auto 0; padding: 0 var(--pad); color: va
 /* ===== Module Switching (PC & Mobile unified) ===== */
 body[data-mtab="overview"] .mod-pane:not([data-mod="overview"]),
 body[data-mtab="positions"] .mod-pane:not([data-mod="positions"]),
-body[data-mtab="earnings"] .mod-pane:not([data-mod="earnings"]),
-body[data-mtab="frr"] .mod-pane:not([data-mod="frr"]) {
+body[data-mtab="earnings"] .mod-pane:not([data-mod="earnings"]) {
   display: none;
 }
 .mod-single .fill-card, .mod-single .panel { margin-top: 0; }
@@ -750,34 +749,4 @@ body[data-mtab="frr"] .mod-pane:not([data-mod="frr"]) {
 @media (min-width: 1280px) {
   .overview-grid { gap: 24px; }
   #chartWrap { height: 350px; }
-}
-
-
-/* ===== Overview after FRR moved to its own tab ===== */
-.overview-grid { display: block; }
-.overview-grid > .ov-main { min-width: 0; }
-@media (min-width: 960px) {
-  .overview-grid {
-    display: grid;
-    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
-    gap: 20px;
-    align-items: stretch;
-  }
-  .overview-grid > .ov-main { display: contents; }
-  .ov-main > .hero { min-width: 0; }
-  .ov-main > .kpis {
-    margin-top: 0;
-    grid-template-columns: 1fr 1fr;
-    grid-auto-rows: 1fr;
-    align-content: stretch;
-  }
-  .ov-main > .kpis .kpi { display: flex; flex-direction: column; justify-content: center; }
-  .ov-main > .kpis .kpi.split { display: grid; align-content: center; }
-  [data-mod="frr"] .frr-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-}
-@media (min-width: 1280px) {
-  .overview-grid { gap: 24px; }
-}
-@media (max-width: 380px) {
-  .mod-tab { padding: 8px 6px; gap: 4px; font-size: 12px; }
 }
