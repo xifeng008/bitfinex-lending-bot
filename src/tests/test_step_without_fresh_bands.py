@@ -118,12 +118,12 @@ def _submitted_rates(client) -> list[float]:
 @pytest.mark.parametrize("mode", ["cached", "none", "fresh"])
 def test_offer_aged_over_2h_steps_down_regardless_of_bands_mode(mode):
     # 深度价不可用(订单簿只有廉价档但累计目标存在;这里簿的正数档 0.013 < 挂价),
-    # 挂满 60 分钟后降 0.0007,且不依赖 30 天期成交。
+    # 挂满 40 分钟后降 0.0008,且不依赖 30 天期成交。
     now_ms = time.time() * 1000
     client = _prepare(mode, [_offer(1, 0.0359751, 130, now_ms)])
     _run(client)
     assert client.cancelled == [1]
-    assert _submitted_rates(client) == [pytest.approx(0.0352751, abs=1e-7)]
+    assert _submitted_rates(client) == [pytest.approx(0.0351751, abs=1e-7)]
     assert int(client.submitted[0]["period"]) == 30
 
 
@@ -141,7 +141,7 @@ def test_one_step_per_reprice_even_if_many_steps_overdue(mode):
     now_ms = time.time() * 1000
     client = _prepare(mode, [_offer(1, 0.0340178, 6 * 60, now_ms)])
     _run(client)
-    assert _submitted_rates(client) == [pytest.approx(0.0340178 - 0.0007, abs=1e-7)]
+    assert _submitted_rates(client) == [pytest.approx(0.0340178 - 0.0008, abs=1e-7)]
 
 
 @pytest.mark.parametrize("mode", ["cached", "none"])
@@ -180,7 +180,7 @@ def test_no_orderbook_clearing_or_market_switch_when_not_fresh(mode, monkeypatch
     monkeypatch.setattr(bot, "restore_long_market", boom)
     _run(client)
     rates = _submitted_rates(client)
-    assert rates == [pytest.approx(0.0352751, abs=1e-7)]
+    assert rates == [pytest.approx(0.0351751, abs=1e-7)]
     assert all(r > LOW_BOOK_RATE * 100 for r in rates)
 
 

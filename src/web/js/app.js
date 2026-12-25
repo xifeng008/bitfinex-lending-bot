@@ -591,7 +591,7 @@ function renderMaturityStrip(hostId, items, total) {
 }
 
 // ===== 合并视图:「全部 (USDT+USD)」 =====
-const STRATEGY_NOTE = "新挂单起挂价 = max(累计卖盘深度价, FRR, 0.020%/日)，USDT 看卖盘累计 8 万、USD 看卖盘累计 80 万；未成交时每小时降 0.0007%/日，降到深度价即停，绝不低于 0.020%/日；天期按挂单利率分 2 / 4 / 30 / 60 / 120 天；已撮合的贷款不做收回。";
+const STRATEGY_NOTE = "新挂单起挂价 = max(min(FRR, 0.045%), 累计卖盘深度价, 0.020%/日)，FRR 封顶 0.045%，深度价更高则按深度价；USDT 看卖盘累计 10 万、USD 看卖盘累计 50 万；未成交时每 40 分钟降 0.0008%/日，降到深度价即停，绝不低于 0.020%/日；天期按挂单利率分 2 / 4 / 30 / 60 / 120 天；已撮合的贷款不做收回。";
 const ALL_KEY = "ALL";
 const ALL_UNIT = "USD";
 const CCY_ORDER = ["UST", "USD"];

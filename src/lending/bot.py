@@ -12,8 +12,8 @@
 
 挂单天期硬性上限 MAX_PERIOD_DAYS(120 天),config 设更大也会被压回来。
 
-2026-12-25 策略:新资金起挂 max(累计卖盘深度价, FRR, 0.020%);既有挂单每 60 分钟
-在仍高于深度价时降 0.0007%/日,降到深度价停住排队,绝不低于 0.020%/日。
+2026-12-25 策略:新资金起挂 max(min(FRR, 0.045%), 累计卖盘深度价, 0.020%);既有挂单每 40 分钟
+在仍高于深度价时降 0.0008%/日,降到深度价停住排队,绝不低于 0.020%/日。
 设 DRY_RUN=1 只会印出将执行的动作,不会真的下单/取消。
 """
 
@@ -452,7 +452,7 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
             f"已成交的放贷会依原本天期(最长 {MAX_PERIOD_DAYS} 天)自然到期回流")
         return
 
-    # 起挂价 = max(累计卖盘深度价, FRR, 绝对保底 0.020%)。
+    # 起挂价 = max(min(FRR, frr_cap_pct 0.045%), 累计卖盘深度价, 绝对保底 0.020%)。
     cfg = dict(cfg)
     frr_pct = funding_frr_daily_pct(client, symbol)
     depth_rate = fetch_ask_depth_rate(client, symbol, cfg)
@@ -560,16 +560,16 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
         step_age_min = (now_ms - born) / 60_000
         target = depth_step_target(rate_now, step_age_min, depth_rate, cfg)
         # 天期只由挂单利率决定,旧的「改挂短/长天期市场」不再单独触发撤单重挂,
-        # 否则会在利率不变时反复撤单并把 60 分钟降价计时清零。
+        # 否则会在利率不变时反复撤单并把 40 分钟降价计时清零。
         if abs(target - rate_now) <= 1e-9:
             continue
         # 利率确实要变时直接重挂,不受 reprice_tolerance_pct 相对容差压制
-        # (高利率下 0.0007 的降幅可能小于 0.5% 相对容差)。
+        # (高利率下 0.0008 的降幅可能小于 0.5% 相对容差)。
         amount = abs(float(offer[O_AMOUNT]))
         period = pick_period(target, market, spike, cfg)
         dest_now = destination_rate(market_clearing, cfg, age_min, floor_idle_min)
         # 利率真的向上调时才重置起点与计时;向下或不变时继承年龄与「到达下限」时间。
-        # 每次重挂都从当前利率重新计 60 分钟;新起始价记为重挂后的利率。
+        # 每次重挂都从当前利率重新计 40 分钟;新起始价记为重挂后的利率。
         new_born, new_start, new_idle = now_ms, target, idle_since
         new_floor = None
         if amount < float(cfg.get("min_offer_size", 150)):  # 部分成交剩的零头,收回并入新资金

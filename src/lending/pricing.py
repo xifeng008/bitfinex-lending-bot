@@ -604,10 +604,11 @@ def should_close_unused_loan(used: bool, rate_pct: float, floor_pct: float) -> b
 
 
 # ----------------------------------------------------------------------------
-# 2026-12-25 策略:累计卖盘深度参考价 + 双锚起挂 + 每小时 0.0007 降价(到深度价停)
+# 2026-12-25 策略:累计卖盘深度参考价 + FRR(封顶 0.045%)双锚起挂 + 每 40 分钟 0.0008 降价(到深度价停)
 # ----------------------------------------------------------------------------
 DEFAULT_ABSOLUTE_FLOOR_PCT = 0.020
 DEFAULT_UNUSED_RECALL_SPREAD_PCT = 0.002
+DEFAULT_FRR_CAP_PCT = 0.045  # 起挂时 FRR 的上限(日利率%);深度价不受此上限
 
 
 def absolute_floor_pct(cfg: dict) -> float:
@@ -671,19 +672,42 @@ def ask_depth_rate_from_book(book: list, target: float) -> float | None:
     return asks[-1][0]
 
 
+def frr_cap_pct(cfg: dict) -> float | None:
+    """起挂时 FRR 的上限(日利率%)。缺失或无效时默认 0.045;显式 <=0 表示不封顶。"""
+    raw = cfg.get("frr_cap_pct", DEFAULT_FRR_CAP_PCT)
+    if raw in (None, ""):
+        return DEFAULT_FRR_CAP_PCT
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_FRR_CAP_PCT
+    return value if value > 0 else None
+
+
 def dual_anchor_start_rate(depth_rate: float | None, frr_rate: float | None, cfg: dict) -> float:
-    """新资金起挂价 = max(累计卖盘深度价, FRR, 绝对保底);缺失的锚忽略,绝不低于保底。"""
+    """新资金起挂价 = max(min(FRR, frr_cap_pct 0.045%), 累计卖盘深度价, 绝对保底)。
+
+    FRR 封顶 0.045%/日;深度价不封顶(深度价高于 0.045% 时按深度价)。缺失的锚忽略,绝不低于保底。
+    """
     floor = absolute_floor_pct(cfg)
     cands = [floor]
-    for v in (depth_rate, frr_rate):
+
+    def _pos(v):
         if v is None:
-            continue
+            return None
         try:
             fv = float(v)
         except (TypeError, ValueError):
-            continue
-        if fv > 0:
-            cands.append(fv)
+            return None
+        return fv if fv > 0 else None
+
+    d = _pos(depth_rate)
+    if d is not None:
+        cands.append(d)
+    f = _pos(frr_rate)
+    if f is not None:
+        cap = frr_cap_pct(cfg)
+        cands.append(min(f, cap) if cap is not None else f)
     return max(cands)
 
 
@@ -692,7 +716,7 @@ def depth_step_target(current_rate: float, age_minutes: float, depth_rate: float
     """既有挂单的下一步利率。
 
     - 当前利率低于绝对保底:抬回保底。
-    - 在当前利率上挂了不到 rate_step_minutes(60 分钟):不动。
+    - 在当前利率上挂了不到 rate_step_minutes(40 分钟):不动。
     - 深度价可用且当前利率 <= 深度价:停住排队,不降。
     - 深度价可用且当前利率 > 深度价:降到 max(当前 - step, 深度价, 保底)。
     - 深度价不可用:按时间降到 max(当前 - step, 保底),不冻结。

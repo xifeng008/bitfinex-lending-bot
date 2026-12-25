@@ -22,16 +22,17 @@ def test_usd_and_ust_independent_configs_with_new_strategy():
     cur = _config()["currencies"]
     usd, ust = cur["USD"], cur["UST"]
     # 两套独立配置:除深度门槛外初期参数相同
-    assert usd["ask_depth_target"] == 800000
-    assert ust["ask_depth_target"] == 80000
+    assert usd["ask_depth_target"] == 500000
+    assert ust["ask_depth_target"] == 100000
     assert {k: v for k, v in usd.items() if k != "ask_depth_target"} == \
         {k: v for k, v in ust.items() if k != "ask_depth_target"}
     for c in (usd, ust):
         assert c["enabled"] is True
         assert c["reserve_amount"] == 0
         assert c["max_lend_amount"] == 0
-        assert c["rate_step_pct"] == 0.0007
-        assert c["rate_step_minutes"] == 60
+        assert c["rate_step_pct"] == 0.0008
+        assert c["rate_step_minutes"] == 40
+        assert c["frr_cap_pct"] == 0.045
         assert c["min_daily_rate_pct"] == 0.020
         assert c["absolute_min_daily_rate_pct"] == 0.020
         assert c["floor_hold_minutes"] == 0
