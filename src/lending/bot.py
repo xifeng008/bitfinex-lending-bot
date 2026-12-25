@@ -10,7 +10,10 @@
      d. 新资金拆成多笔,默认挑目标价较高的市场;长天期闲置过久则改挂短天期
   3. 任一币别失败以非零状态码结束,让 GitHub Actions 显示红灯
 
-挂单天期硬性上限 MAX_PERIOD_DAYS(30 天),config 设更大也会被压回来。
+挂单天期硬性上限 MAX_PERIOD_DAYS(120 天),config 设更大也会被压回来。
+
+2026-12-25 策略:新资金起挂 max(累计卖盘深度价, FRR, 0.020%);既有挂单每 60 分钟
+在仍高于深度价时降 0.0007%/日,降到深度价停住排队,绝不低于 0.020%/日。
 设 DRY_RUN=1 只会印出将执行的动作,不会真的下单/取消。
 """
 
@@ -32,6 +35,7 @@ from lending.bfx import (
     C_RATE,
     C_RENEW,
     MAX_PERIOD_DAYS,
+    REFERENCE_PERIOD_DAYS,
     MIN_PERIOD_DAYS,
     O_AMOUNT,
     O_ID,
@@ -59,6 +63,12 @@ from lending.pricing import (
     clamp_period,
     best_lend_bid,
     clearing_rate,
+    ask_depth_rate_from_book,
+    ask_depth_target,
+    depth_step_target,
+    dual_anchor_start_rate,
+    should_recall_unused_loan,
+    unused_recall_spread,
     destination_rate,
     group_rates,
     offer_target,
@@ -129,7 +139,7 @@ def load_pricing_market(client: Bitfinex, symbol: str, cfg: dict
     book_asks: list = []
     try:
         raw = client.public(f"book/{symbol}/P0?len=100")
-        book_bids, book_asks = parse_funding_book(raw, MAX_PERIOD_DAYS)
+        book_bids, book_asks = parse_funding_book(raw, REFERENCE_PERIOD_DAYS)
     except Exception as exc:  # noqa: BLE001 — 没有簿就只用成交清算
         log(f"{symbol}: 取订单簿失败,只用成交清算价 — {exc}")
     return bands, fills, book_asks, book_bids
@@ -333,16 +343,32 @@ def submit_offer(client: Bitfinex, symbol: str, amount: float, rate_pct: float, 
 
 
 
-def close_unused_loans_below_floor(client: Bitfinex, symbol: str, currency: str,
-                                   cfg: dict, dry_run: bool) -> int:
-    """收回利率低于下限的未使用贷款,资金回到钱包后本轮按设定天期重挂。
+def fetch_ask_depth_rate(client: Bitfinex, symbol: str, cfg: dict) -> float | None:
+    """公开资金订单簿 P0 的累计卖盘深度参考价(日利率%)。取不到时 None。"""
+    target = ask_depth_target(cfg)
+    if target <= 0:
+        return None
+    try:
+        raw = client.public(f"book/{symbol}/P0?len=100")
+    except Exception as exc:  # noqa: BLE001 — 深度取不到时起挂退回 FRR/保底,降价按时间走
+        log(f"{symbol}: 取资金订单簿失败,本轮无深度参考价 — {exc}")
+        return None
+    if not isinstance(raw, list):
+        log(f"{symbol}: 资金订单簿格式异常({type(raw).__name__}),本轮无深度参考价")
+        return None
+    return ask_depth_rate_from_book(raw, target)
 
-    只打 auth/r/funding/loans(未使用);不会去动 credits(已使用,包括长天期与
-    已借出的贷款)。
+
+def close_unused_loans_below_floor(client: Bitfinex, symbol: str, currency: str,
+                                   cfg: dict, dry_run: bool,
+                                   depth_rate: float | None = None) -> int:
+    """收回「市价明显高于自身利率」的未使用贷款,资金回到钱包后本轮重挂。
+
+    条件:深度参考价可用,且 深度参考价 >= 贷款利率 + unused_recall_spread_pct(0.002)。
+    不再因为贷款利率低于 min_daily_rate_pct 就收回。
+    只打 auth/r/funding/loans(未使用);不会去动 credits(已使用)。
     """
-    floor = float(cfg.get("min_daily_rate_pct", 0.0))
-    if floor <= 0:
-        return 0
+    spread = unused_recall_spread(cfg)
     try:
         loans = client.auth(f"auth/r/funding/loans/{symbol}")
     except Exception as exc:  # noqa: BLE001
@@ -366,17 +392,20 @@ def close_unused_loans_below_floor(client: Bitfinex, symbol: str, currency: str,
         # side: 1=放贷方, 0=同时是借贷方; -1=借款方(不该动)
         if side < 0:
             continue
-        if should_close_unused_loan(used=False, rate_pct=rate_pct, floor_pct=floor):
+        if should_recall_unused_loan(used=False, loan_rate_pct=rate_pct,
+                                     depth_rate=depth_rate, spread_pct=spread):
             to_close.append((oid, rate_pct, amount, period))
     now = time.time()
     pending = [(oid, r, a, p) for oid, r, a, p in to_close if now >= CLOSE_FAIL_UNTIL.get(oid, 0)]
     skipped = len(to_close) - len(pending)
-    log(f"{currency}: 未使用贷款 {len(loans)} 笔,其中 {len(to_close)} 笔低于下限 {floor:.4f}%/日"
-        + (f",{skipped} 笔近期已拒收回、暂不重试" if skipped else f",将收回后按 {MAX_PERIOD_DAYS} 天重挂"))
+    depth_s = "无" if depth_rate is None else f"{depth_rate:.4f}%/日"
+    log(f"{currency}: 未使用贷款 {len(loans)} 笔,深度参考价 {depth_s},"
+        f"其中 {len(to_close)} 笔满足 深度价 >= 贷款利率 + {spread:.4f}%"
+        + (f",{skipped} 笔近期已拒收回、暂不重试" if skipped else ",将收回后重挂"))
     closed = 0
     for oid, rate_pct, amount, period in pending:
         log(f"{currency}: 收回未使用贷款 #{oid} — {amount:.2f} @ {rate_pct:.4f}%/日,{period} 天"
-            f"(低于下限 {floor:.4f}%/日)")
+            f"(深度参考价 {depth_s} >= 贷款利率 + {spread:.4f}%)")
         if not dry_run:
             try:
                 resp = client.auth("auth/w/funding/close", {"id": oid})
@@ -420,25 +449,21 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
             f"已成交的放贷会依原本天期(最长 {MAX_PERIOD_DAYS} 天)自然到期回流")
         return
 
-    # 最高/起始挂价跟随公开牌价 FRR(ticker 第一项 ×100),不低于正常下限。
+    # 起挂价 = max(累计卖盘深度价, FRR, 绝对保底 0.020%)。
     cfg = dict(cfg)
     frr_pct = funding_frr_daily_pct(client, symbol)
+    depth_rate = fetch_ask_depth_rate(client, symbol, cfg)
     normal_floor = float(cfg.get("min_daily_rate_pct", 0.0))
-    if frr_pct is not None:
-        cfg["preferred_daily_rate_pct"] = max(frr_pct, normal_floor)
-        log(f"{currency}: 牌价 FRR {frr_pct:.6f}%/日 (年化 {frr_pct * 365:.2f}%),"
-            f"本轮起始挂价 {cfg['preferred_daily_rate_pct']:.6f}%/日")
-    else:
-        pref = cfg.get("preferred_daily_rate_pct")
-        if pref in (None, ""):
-            cfg["preferred_daily_rate_pct"] = normal_floor
-        else:
-            cfg["preferred_daily_rate_pct"] = max(float(pref), normal_floor)
-        log(f"{currency}: 无 FRR,起始挂价退回 {float(cfg['preferred_daily_rate_pct']):.6f}%/日")
+    start_rate_now = dual_anchor_start_rate(depth_rate, frr_pct, cfg)
+    cfg["preferred_daily_rate_pct"] = start_rate_now
+    depth_s = "无" if depth_rate is None else f"{depth_rate:.6f}%/日"
+    frr_s = "无" if frr_pct is None else f"{frr_pct:.6f}%/日 (年化 {frr_pct * 365:.2f}%)"
+    log(f"{currency}: 深度参考价(卖盘累计 {ask_depth_target(cfg):,.0f}) {depth_s},"
+        f"牌价 FRR {frr_s},本轮起始挂价 {start_rate_now:.6f}%/日"
+        f" (APR {start_rate_now * 365:.2f}%),保底 {normal_floor:.4f}%/日")
 
-    # 先收回低于下限的未使用贷款,让资金本轮就能按设定天期、按新下限重挂。
-    # 已使用的 credits 不会被这条路径碰到。
-    close_unused_loans_below_floor(client, symbol, currency, cfg, dry_run)
+    # 未使用贷款:仅当深度参考价 >= 贷款利率 + 0.002%/日 才收回重挂。已使用 credits 不碰。
+    close_unused_loans_below_floor(client, symbol, currency, cfg, dry_run, depth_rate=depth_rate)
 
     fresh_bands, fills_by_period, book_asks, book_bids = load_pricing_market(client, symbol, cfg)
     if fresh_bands is not None:
@@ -449,11 +474,11 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
     clearing = None
     live_bid = None
     if bands_mode == "fresh":
-        fills7 = fills_by_period.get(MAX_PERIOD_DAYS) or []
+        fills7 = fills_by_period.get(REFERENCE_PERIOD_DAYS) or []
         live_bid = best_lend_bid(book_bids, cfg) if book_bids else None
         clearing = clearing_rate(fills7, book_asks, cfg, now_ms=now_ms, book_bids=book_bids)
     dest = destination_rate(clearing, cfg)
-    clearing_by_market = {MAX_PERIOD_DAYS: clearing} if clearing is not None else {}
+    clearing_by_market = {REFERENCE_PERIOD_DAYS: clearing} if clearing is not None else {}
     if bands_mode == "cached":
         log(f"{currency}: 近 1 小时无可用成交(或成交取不到),沿用进程内上一份成交带;"
             f"既有挂单仍按时间阶梯降价,不用清算价/订单簿定价")
@@ -474,9 +499,8 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
 
     # 1. 既有挂单:依年龄递减目标价,偏高就撤单重挂(新单继承年龄);
     #    长天期闲置超过 switch_to_short_after_minutes 则改挂短天期回收。
-    #    近 1 小时无 30 天期成交(bands_mode 为 cached/none)时,清算价与最佳 bid 为 None,
-    #    既有挂单仍按时间阶梯降价(每 2 小时 0.001,下限 0.026,满 24h 到 0.025),
-    #    绝不退回订单簿定价。
+    #    降价只看「在当前利率上挂了多久」与深度参考价,与近 1 小时有没有 30 天期成交无关
+    #    (bands_mode 为 cached/none 时照样按时间降价)。
     #    市场切换与利率重挂共用一次 cancel/submit,避免双撤。
     tol = float(cfg.get("reprice_tolerance_pct", 0.5)) / 100
     normal_floor = float(cfg.get("min_daily_rate_pct", 0.0))
@@ -528,31 +552,23 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
             market = restore_to
         # 最长天期清算价;没有清算时仍按阶梯挂价,绝不因成交失败改用订单簿砸价
         market_clearing = clearing if market >= MAX_PERIOD_DAYS else clearing
-        target = offer_target(start_rate, age_min, market_clearing, cfg, best_bid=live_bid,
-                              idle_minutes=idle_min, floor_idle_minutes=floor_idle_min,
-                              current_rate=rate_now)
-        # 目标刚到下限时也启动 24h 计时(本轮尚未挂在下限上)
-        if target <= normal_floor + 1e-9:
-            if floor_since is None:
-                floor_since = now_ms
-                OFFER_AT_FLOOR_SINCE[oid] = floor_since
-            floor_idle_min = max(0.0, (now_ms - floor_since) / 60_000)
-            # 用更新后的 floor_idle 再算一次,满 24h 才给到 0.025
-            target = offer_target(start_rate, age_min, market_clearing, cfg, best_bid=live_bid,
-                                  idle_minutes=idle_min, floor_idle_minutes=floor_idle_min,
-                                  current_rate=rate_now)
-        if not switch and restore_to is None and rate_now <= target * (1 + tol):
+        # 在「当前利率」上挂了多久。降价重挂后出生时间重置为当下,每档至少间隔
+        # rate_step_minutes;零头并单继承原出生时间;进程重启后用交易所创建时间播种。
+        step_age_min = (now_ms - born) / 60_000
+        target = depth_step_target(rate_now, step_age_min, depth_rate, cfg)
+        # 天期只由挂单利率决定,旧的「改挂短/长天期市场」不再单独触发撤单重挂,
+        # 否则会在利率不变时反复撤单并把 60 分钟降价计时清零。
+        if abs(target - rate_now) <= 1e-9:
             continue
+        # 利率确实要变时直接重挂,不受 reprice_tolerance_pct 相对容差压制
+        # (高利率下 0.0007 的降幅可能小于 0.5% 相对容差)。
         amount = abs(float(offer[O_AMOUNT]))
         period = pick_period(target, market, spike, cfg)
         dest_now = destination_rate(market_clearing, cfg, age_min, floor_idle_min)
         # 利率真的向上调时才重置起点与计时;向下或不变时继承年龄与「到达下限」时间。
-        if dest_now > start_rate + 1e-12 or target > rate_now * (1 + tol):
-            new_born, new_start, new_idle = now_ms, max(dest_now, target), now_ms
-            new_floor = None  # 向上离开下限
-        else:
-            new_born, new_start, new_idle = born, start_rate, idle_since
-            new_floor = floor_since if target <= normal_floor + 1e-9 else None
+        # 每次重挂都从当前利率重新计 60 分钟;新起始价记为重挂后的利率。
+        new_born, new_start, new_idle = now_ms, target, idle_since
+        new_floor = None
         if amount < float(cfg.get("min_offer_size", 150)):  # 部分成交剩的零头,收回并入新资金
             log(f"{currency}: 收回 #{oid} — 剩 {amount:.2f} 不足最小额,并入可用资金重挂")
         elif switch:
@@ -661,8 +677,8 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
     # 3. 新资金:每笔在各市场中挑目标价最高者。
     #    刚做完零头并单时,第一笔继承被撤单的出生时间与定价市场,递减定价才不会重来。
     # 若本轮没有算到清算价(成交失败),新单仍按用户下限挂,不用订单簿最优价。
-    plan_clearing = clearing_by_market or {MAX_PERIOD_DAYS: None}
-    plan = plan_new_offers(available, bands or {MAX_PERIOD_DAYS: [dest]}, spike, cfg,
+    plan_clearing = clearing_by_market or {REFERENCE_PERIOD_DAYS: None}
+    plan = plan_new_offers(available, bands or {REFERENCE_PERIOD_DAYS: [dest]}, spike, cfg,
                            clearing_by_market=plan_clearing)
     log(f"{currency}: 可挂出资金 {available:.2f},拆成 {len(plan)} 笔")
     for i, (amount, rate_pct, period, market) in enumerate(plan):

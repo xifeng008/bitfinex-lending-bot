@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import math
 
-from lending.bfx import MAX_PERIOD_DAYS, MIN_PERIOD_DAYS, PT_AMOUNT, PT_MTS, PT_PERIOD, PT_RATE
+from lending.bfx import MAX_PERIOD_DAYS, MIN_PERIOD_DAYS, REFERENCE_PERIOD_DAYS, PT_AMOUNT, PT_MTS, PT_PERIOD, PT_RATE
 
 def clamp_period(days) -> int:
     """天期硬性限制在 [MIN_PERIOD_DAYS, MAX_PERIOD_DAYS],config 设错也不会超过上限。"""
@@ -97,19 +97,27 @@ def split_amount(available: float, cfg: dict) -> list[float]:
     return [chunk] * n if chunk >= min_size else []
 
 
-# 用户规则(2026-12-13):天期按挂单自己的日利率%分档
-PERIOD_BAND_LONG_PCT = 0.03    # >= 0.03%/日 → 30 天
-PERIOD_BAND_MID_PCT = 0.024   # 0.024 ~ 0.03%/日(不含 0.03)→ 7 天;低于 0.024 → 2 天
+# 用户规则(2026-12-25):天期按挂单自己的日利率%分 5 档
+PERIOD_BAND_120_PCT = 0.070   # >= 0.070%/日 → 120 天
+PERIOD_BAND_60_PCT = 0.045    # 0.045 ~ 0.070%/日(不含 0.070)→ 60 天
+PERIOD_BAND_30_PCT = 0.030    # 0.030 ~ 0.045%/日(不含 0.045)→ 30 天
+PERIOD_BAND_4_PCT = 0.024     # 0.024 ~ 0.030%/日(不含 0.030)→ 4 天;低于 0.024 → 2 天
+PERIOD_BAND_LONG_PCT = PERIOD_BAND_30_PCT  # 兼容旧名
+PERIOD_BAND_MID_PCT = PERIOD_BAND_4_PCT    # 兼容旧名
 _BAND_EPS = 1e-9              # 浮点误差容忍,避免 0.0299999999 被判到下一档
 
 
 def period_for_rate(rate_pct: float) -> int:
-    """按挂单自身日利率%(每日)决定天期:>=0.03 → 30;>=0.024 → 7;否则 2。"""
+    """按挂单自身日利率%(每日)决定天期:>=0.070 → 120;>=0.045 → 60;>=0.030 → 30;>=0.024 → 4;否则 2。"""
     rate = float(rate_pct)
-    if rate >= PERIOD_BAND_LONG_PCT - _BAND_EPS:
-        return MAX_PERIOD_DAYS
-    if rate >= PERIOD_BAND_MID_PCT - _BAND_EPS:
-        return 7
+    if rate >= PERIOD_BAND_120_PCT - _BAND_EPS:
+        return 120
+    if rate >= PERIOD_BAND_60_PCT - _BAND_EPS:
+        return 60
+    if rate >= PERIOD_BAND_30_PCT - _BAND_EPS:
+        return 30
+    if rate >= PERIOD_BAND_4_PCT - _BAND_EPS:
+        return 4
     return MIN_PERIOD_DAYS
 
 
@@ -174,11 +182,11 @@ def plan_new_offers(available: float, bands: dict[int, list[float]], spike_rate_
     amounts = split_amount(available, cfg)
     active = {market: rates for market, rates in bands.items() if rates}
     # 关闭短天期切换时,有清算/下限就强制走 7 天,即使 7 天带暂时为空
-    if (clearing_by_market is not None and MAX_PERIOD_DAYS in clearing_by_market
+    if (clearing_by_market is not None and REFERENCE_PERIOD_DAYS in clearing_by_market
             and float(cfg.get("switch_to_short_after_minutes", 45)) <= 0
             and float(cfg.get("fast_fill_share", 0)) <= 0):
-        dest = destination_rate(clearing_by_market.get(MAX_PERIOD_DAYS), cfg)
-        active[MAX_PERIOD_DAYS] = active.get(MAX_PERIOD_DAYS) or [dest]
+        dest = destination_rate(clearing_by_market.get(REFERENCE_PERIOD_DAYS), cfg)
+        active[REFERENCE_PERIOD_DAYS] = active.get(REFERENCE_PERIOD_DAYS) or [dest]
     if not amounts or not active:
         return []
 
@@ -197,10 +205,10 @@ def plan_new_offers(available: float, bands: dict[int, list[float]], spike_rate_
     plan: list[tuple[float, float, int, int]] = []
 
     for rung, amount in enumerate(amounts):
-        if (clearing_by_market is not None and MAX_PERIOD_DAYS in clearing_by_market
+        if (clearing_by_market is not None and REFERENCE_PERIOD_DAYS in clearing_by_market
                 and float(cfg.get("switch_to_short_after_minutes", 45)) <= 0
-                and share <= 0 and MAX_PERIOD_DAYS in active):
-            market = MAX_PERIOD_DAYS
+                and share <= 0 and REFERENCE_PERIOD_DAYS in active):
+            market = REFERENCE_PERIOD_DAYS
         elif len(active) == 1 or share <= 0:
             market = highest_market(rung)
         elif share >= 1:
@@ -593,3 +601,129 @@ def should_close_unused_loan(used: bool, rate_pct: float, floor_pct: float) -> b
     if used:
         return False
     return float(rate_pct) + 1e-9 < float(floor_pct)
+
+
+# ----------------------------------------------------------------------------
+# 2026-12-25 策略:累计卖盘深度参考价 + 双锚起挂 + 每小时 0.0007 降价(到深度价停)
+# ----------------------------------------------------------------------------
+DEFAULT_ABSOLUTE_FLOOR_PCT = 0.020
+DEFAULT_UNUSED_RECALL_SPREAD_PCT = 0.002
+
+
+def absolute_floor_pct(cfg: dict) -> float:
+    """绝对保底日利率%:取 min_daily_rate_pct 与 absolute_min_daily_rate_pct 中的较高者,至少不为负。"""
+    vals = []
+    for key in ("min_daily_rate_pct", "absolute_min_daily_rate_pct"):
+        raw = cfg.get(key)
+        if raw in (None, ""):
+            continue
+        try:
+            vals.append(float(raw))
+        except (TypeError, ValueError):
+            continue
+    return max(vals) if vals else DEFAULT_ABSOLUTE_FLOOR_PCT
+
+
+def ask_depth_target(cfg: dict) -> float:
+    try:
+        return float(cfg.get("ask_depth_target", 0) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def lender_ask_levels(book: list) -> list[tuple[float, float]]:
+    """资金订单簿里的放贷挂单(卖盘):[(日利率%, 金额), ...]。
+
+    Bitfinex v2 funding book 每档为 [RATE, PERIOD, COUNT, AMOUNT];
+    AMOUNT > 0 为放贷方挂单(对应 ticker 的 ASK 侧),AMOUNT < 0 为借款方出价。
+    所有天期都计入;RATE <= 0 或 AMOUNT <= 0 的档忽略。
+    """
+    out: list[tuple[float, float]] = []
+    if not isinstance(book, list):
+        return out
+    for row in book:
+        try:
+            rate = float(row[0])
+            amount = float(row[3])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if rate <= 0 or amount <= 0:
+            continue
+        out.append((rate * 100, amount))
+    return out
+
+
+def ask_depth_rate_from_book(book: list, target: float) -> float | None:
+    """累计卖盘深度参考价(日利率%)。
+
+    放贷卖盘按利率从低到高排序,累加金额直到累计 >= target,该档利率即参考价。
+    全部卖盘累计仍不足 target 时,取最高的卖盘利率;没有卖盘或 target<=0 时 None。
+    """
+    asks = lender_ask_levels(book)
+    if not asks or target <= 0:
+        return None
+    asks.sort(key=lambda x: x[0])
+    cum = 0.0
+    for rate, amount in asks:
+        cum += amount
+        if cum + 1e-9 >= target:
+            return rate
+    return asks[-1][0]
+
+
+def dual_anchor_start_rate(depth_rate: float | None, frr_rate: float | None, cfg: dict) -> float:
+    """新资金起挂价 = max(累计卖盘深度价, FRR, 绝对保底);缺失的锚忽略,绝不低于保底。"""
+    floor = absolute_floor_pct(cfg)
+    cands = [floor]
+    for v in (depth_rate, frr_rate):
+        if v is None:
+            continue
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            continue
+        if fv > 0:
+            cands.append(fv)
+    return max(cands)
+
+
+def depth_step_target(current_rate: float, age_minutes: float, depth_rate: float | None,
+                      cfg: dict) -> float:
+    """既有挂单的下一步利率。
+
+    - 当前利率低于绝对保底:抬回保底。
+    - 在当前利率上挂了不到 rate_step_minutes(60 分钟):不动。
+    - 深度价可用且当前利率 <= 深度价:停住排队,不降。
+    - 深度价可用且当前利率 > 深度价:降到 max(当前 - step, 深度价, 保底)。
+    - 深度价不可用:按时间降到 max(当前 - step, 保底),不冻结。
+    """
+    floor = absolute_floor_pct(cfg)
+    cur = float(current_rate)
+    if cur < floor - 1e-12:
+        return floor
+    if age_minutes + 1e-9 < rate_step_minutes(cfg):
+        return cur
+    step = rate_step_pct(cfg)
+    if depth_rate is not None and cur <= float(depth_rate) + 1e-12:
+        return cur
+    nxt = cur - step
+    if depth_rate is not None:
+        nxt = max(nxt, float(depth_rate))
+    return max(nxt, floor)
+
+
+def unused_recall_spread(cfg: dict) -> float:
+    raw = cfg.get("unused_recall_spread_pct", DEFAULT_UNUSED_RECALL_SPREAD_PCT)
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return DEFAULT_UNUSED_RECALL_SPREAD_PCT
+
+
+def should_recall_unused_loan(used: bool, loan_rate_pct: float, depth_rate: float | None,
+                              spread_pct: float = DEFAULT_UNUSED_RECALL_SPREAD_PCT) -> bool:
+    """未使用贷款仅在深度参考价 >= 贷款利率 + spread 时收回;深度价缺失不收回;已使用一律不动。"""
+    if used or depth_rate is None:
+        return False
+    return float(depth_rate) + 1e-12 >= float(loan_rate_pct) + float(spread_pct)
+

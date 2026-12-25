@@ -1,0 +1,393 @@
+"""2026-12-25 策略:累计卖盘深度参考价、双锚起挂、每小时 0.0007 降价、5 档天期、未使用贷款价差收回。"""
+from __future__ import annotations
+
+import json
+import time
+
+import pytest
+
+from lending import bot
+from lending.bfx import MAX_PERIOD_DAYS
+from lending.bot import (
+    OFFER_AT_FLOOR_SINCE,
+    OFFER_BORN,
+    OFFER_IDLE_SINCE,
+    OFFER_MARKET,
+    OFFER_START_RATE,
+    run_currency,
+)
+from lending.pricing import (
+    _BANDS_CACHE,
+    ask_depth_rate_from_book,
+    clamp_period,
+    depth_step_target,
+    dual_anchor_start_rate,
+    lender_ask_levels,
+    period_for_rate,
+    pick_period,
+    should_recall_unused_loan,
+)
+
+CFG_ALL = json.loads(open("config.json", encoding="utf-8").read())["currencies"]
+USD = dict(CFG_ALL["USD"])
+UST = dict(CFG_ALL["UST"])
+
+
+def _row(rate_decimal: float, amount: float, period: int = 2) -> list:
+    return [rate_decimal, period, 1, amount]
+
+
+# ---------------------------------------------------------------- depth
+
+def test_lender_asks_are_positive_amounts_only_and_skip_nonpositive_rates():
+    book = [
+        _row(0.00030, -500000),    # 借款方出价,忽略
+        _row(0.00025, 1000),
+        _row(0.0, 999999),         # RATE <= 0 忽略
+        _row(-0.0002, 5000),       # 负利率忽略
+        _row(0.00020, -10),
+        _row(0.00022, 2000, 120),  # 其他天期的放贷挂单也计入
+    ]
+    levels = lender_ask_levels(book)
+    assert sorted(levels) == [(pytest.approx(0.022), 2000), (pytest.approx(0.025), 1000)]
+
+
+def test_depth_sorts_ascending_and_stops_at_cumulative_threshold():
+    # 乱序输入;累计:0.020→30k, 0.025→70k, 0.027→90k
+    book = [
+        _row(0.00027, 20000),
+        _row(0.00020, 30000),
+        _row(0.00040, -900000),  # 借款方大单不能算进卖盘深度
+        _row(0.00025, 40000),
+        _row(0.00031, 500000),
+    ]
+    assert ask_depth_rate_from_book(book, 80000) == pytest.approx(0.027)
+    assert ask_depth_rate_from_book(book, 30000) == pytest.approx(0.020)
+    assert ask_depth_rate_from_book(book, 30001) == pytest.approx(0.025)
+    assert ask_depth_rate_from_book(book, 70000) == pytest.approx(0.025)
+
+
+def test_depth_falls_back_to_highest_ask_when_total_below_target():
+    book = [_row(0.00020, 1000), _row(0.00026, 2000), _row(0.00023, 1500)]
+    assert ask_depth_rate_from_book(book, 800000) == pytest.approx(0.026)
+
+
+def test_depth_none_when_empty_or_only_borrower_bids():
+    assert ask_depth_rate_from_book([], 80000) is None
+    assert ask_depth_rate_from_book([_row(0.0003, -1000)], 80000) is None
+    assert ask_depth_rate_from_book("bad", 80000) is None
+    assert ask_depth_rate_from_book([_row(0.0003, 1000)], 0) is None
+
+
+def test_depth_targets_differ_by_currency():
+    assert USD["ask_depth_target"] == 800000
+    assert UST["ask_depth_target"] == 80000
+    # 同一本书:USD 门槛 80 万会走到更高档
+    book = [_row(0.00020, 80000), _row(0.00024, 100000), _row(0.00028, 700000)]
+    assert ask_depth_rate_from_book(book, UST["ask_depth_target"]) == pytest.approx(0.020)
+    assert ask_depth_rate_from_book(book, USD["ask_depth_target"]) == pytest.approx(0.028)
+
+
+# ---------------------------------------------------------------- start rate
+
+@pytest.mark.parametrize("depth,frr,want", [
+    (0.031, 0.028, 0.031),     # 盘口高于 FRR:跟盘口
+    (0.021, 0.032, 0.032),     # 盘口短时砸穿:FRR 顶住
+    (0.015, 0.018, 0.020),     # 两者都低于保底:保底
+    (None, 0.030, 0.030),      # 深度缺失
+    (0.033, None, 0.033),      # FRR 缺失
+    (None, None, 0.020),       # 都缺失:保底
+    (0.019, None, 0.020),
+])
+def test_dual_anchor_start_rate(depth, frr, want):
+    assert dual_anchor_start_rate(depth, frr, USD) == pytest.approx(want)
+
+
+# ---------------------------------------------------------------- step down
+
+def test_no_step_before_60_minutes():
+    assert depth_step_target(0.036, 59.9, 0.030, USD) == pytest.approx(0.036)
+
+
+def test_step_down_0007_after_60_minutes_when_above_depth():
+    assert depth_step_target(0.036, 60, 0.030, USD) == pytest.approx(0.0353)
+
+
+def test_step_stops_at_depth_rate():
+    # 高于深度价但差距小于一步:只降到深度价
+    assert depth_step_target(0.0305, 90, 0.0302, USD) == pytest.approx(0.0302)
+    # 已等于或低于深度价:停住排队
+    assert depth_step_target(0.0302, 600, 0.0302, USD) == pytest.approx(0.0302)
+    assert depth_step_target(0.0290, 600, 0.0302, USD) == pytest.approx(0.0290)
+
+
+def test_step_never_below_0020_floor():
+    assert depth_step_target(0.0204, 120, 0.010, USD) == pytest.approx(0.020)
+    assert depth_step_target(0.0200, 5000, 0.010, USD) == pytest.approx(0.020)
+    assert depth_step_target(0.0203, 120, None, USD) == pytest.approx(0.020)
+    # 已低于保底的挂单抬回保底
+    assert depth_step_target(0.0180, 5, None, USD) == pytest.approx(0.020)
+
+
+def test_step_continues_by_time_when_depth_unavailable():
+    assert depth_step_target(0.0300, 60, None, USD) == pytest.approx(0.0293)
+    assert depth_step_target(0.0240, 61, None, UST) == pytest.approx(0.0233)
+
+
+def test_no_24h_pause_at_old_floor():
+    # 旧规则在 0.026 停 24 小时;新规则只要高于深度价就继续每小时降
+    assert depth_step_target(0.0260, 60, 0.021, USD) == pytest.approx(0.0253)
+    assert depth_step_target(0.0250, 60, None, USD) == pytest.approx(0.0243)
+
+
+# ---------------------------------------------------------------- periods
+
+@pytest.mark.parametrize("rate,days", [
+    (0.0239, 2), (0.024, 4), (0.0299, 4), (0.030, 30),
+    (0.0449, 30), (0.045, 60), (0.0699, 60), (0.070, 120),
+    (0.15, 120), (0.020, 2),
+])
+def test_five_tier_period_boundaries(rate, days):
+    assert period_for_rate(rate) == days
+    assert pick_period(rate, 30, 0.0, USD) == days
+    assert pick_period(rate, 30, 0.0, UST) == days
+
+
+def test_period_cap_allows_120():
+    assert MAX_PERIOD_DAYS == 120
+    assert clamp_period(120) == 120
+    assert clamp_period(60) == 60
+
+
+# ---------------------------------------------------------------- unused loans
+
+def test_unused_recall_requires_depth_spread():
+    assert should_recall_unused_loan(False, 0.024, 0.026, 0.002) is True
+    assert should_recall_unused_loan(False, 0.024, 0.0261, 0.002) is True
+    # 贷款低于 0.026,但深度价没有高出 0.002:不收回
+    assert should_recall_unused_loan(False, 0.024, 0.0259, 0.002) is False
+    assert should_recall_unused_loan(False, 0.024, 0.020, 0.002) is False
+    assert should_recall_unused_loan(False, 0.024, 0.024, 0.002) is False
+    # 深度价缺失:不收回
+    assert should_recall_unused_loan(False, 0.010, None, 0.002) is False
+    # 已使用:一律不动
+    assert should_recall_unused_loan(True, 0.010, 0.050, 0.002) is False
+
+
+# ---------------------------------------------------------------- bot integration
+
+def _offer(oid, rate_pct, age_min, now_ms, period=30, amount=500.0):
+    row = [None] * 16
+    row[0] = oid
+    row[2] = int(now_ms - age_min * 60_000)
+    row[4] = amount
+    row[14] = rate_pct / 100
+    row[15] = period
+    return row
+
+
+def _loan(oid, rate_pct, amount=1000.0, period=30, side=1):
+    row = [None] * 22
+    row[0] = oid
+    row[2] = side
+    row[5] = amount
+    row[11] = rate_pct / 100
+    row[12] = period
+    return row
+
+
+class FakeClient:
+    def __init__(self, offers=(), loans=(), credits=(), book=None, frr=0.0003,
+                 available=0.0, trades_empty=False, book_fail=False):
+        self.offers = list(offers)
+        self.loans = list(loans)
+        self.credits = list(credits)
+        self.book = book
+        self.frr = frr
+        self.available = available
+        self.trades_empty = trades_empty
+        self.book_fail = book_fail
+        self.submitted = []
+        self.cancelled = []
+        self.closed = []
+        self.credit_reads = 0
+        self._next = 5000
+
+    def auth(self, path, body=None):
+        if path.startswith("auth/r/funding/offers/"):
+            return [list(o) for o in self.offers]
+        if path.startswith("auth/r/funding/loans/"):
+            return [list(o) for o in self.loans]
+        if path.startswith("auth/r/funding/credits/"):
+            self.credit_reads += 1
+            return [list(o) for o in self.credits]
+        if path == "auth/r/wallets":
+            return [["funding", "USD", 50000, None, self.available],
+                    ["funding", "UST", 50000, None, self.available]]
+        if path == "auth/w/funding/offer/cancel":
+            self.cancelled.append(int(body["id"]))
+            return [0, "x", None, None, None, None, "SUCCESS", ""]
+        if path == "auth/w/funding/offer/submit":
+            self._next += 1
+            self.submitted.append(dict(body))
+            row = [None] * 16
+            row[0] = self._next
+            return [0, "x", None, None, row, None, "SUCCESS", ""]
+        if path == "auth/w/funding/close":
+            self.closed.append(int(body["id"]))
+            return [0, "x", None, None, None, None, "SUCCESS", ""]
+        raise AssertionError(path)
+
+    def public(self, path):
+        now_ms = time.time() * 1000
+        if path.startswith("ticker/"):
+            return [self.frr] + [0] * 10
+        if path.startswith("trades/"):
+            if self.trades_empty:
+                return []
+            return [[1, int(now_ms - 60_000), -500.0, 0.0003, 30]]
+        if path.startswith("book/"):
+            if self.book_fail:
+                raise RuntimeError("book down")
+            return self.book if self.book is not None else []
+        if path.startswith("candles/"):
+            return []
+        raise AssertionError(path)
+
+
+@pytest.fixture(autouse=True)
+def _clean(monkeypatch):
+    monkeypatch.setattr(bot.time, "sleep", lambda *_: None)
+    tables = (OFFER_BORN, OFFER_MARKET, OFFER_START_RATE, OFFER_IDLE_SINCE, OFFER_AT_FLOOR_SINCE)
+    for t in tables:
+        t.clear()
+    _BANDS_CACHE.clear()
+    bot.LAST_DUST_AT.clear()
+    yield
+    for t in tables:
+        t.clear()
+    _BANDS_CACHE.clear()
+
+
+def _rates(client):
+    return [round(float(s["rate"]) * 100, 7) for s in client.submitted]
+
+
+def _periods(client):
+    return [int(s["period"]) for s in client.submitted]
+
+
+DEPTH_BOOK_USD = [
+    _row(0.00028, 300000, 2),
+    _row(0.00031, 600000, 30),   # 累计 90 万 → USD 深度价 0.031
+    _row(0.00050, 100000, 120),
+    _row(0.00060, -5000000, 30),  # 借款方
+]
+
+
+def test_bot_new_funds_start_at_max_of_depth_and_frr():
+    c = FakeClient(book=DEPTH_BOOK_USD, frr=0.00029, available=1000)
+    run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
+    assert _rates(c) == [pytest.approx(0.031)] * 2
+    assert _periods(c) == [30, 30]
+
+    c2 = FakeClient(book=DEPTH_BOOK_USD, frr=0.00035, available=500)
+    run_currency(c2, "USD", dict(USD), dry_run=False, verbose=False)
+    assert _rates(c2) == [pytest.approx(0.035)]
+
+
+def test_bot_new_funds_floor_when_market_low_and_period_2d():
+    book = [_row(0.00012, 900000)]
+    c = FakeClient(book=book, frr=0.00015, available=500)
+    run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
+    assert _rates(c) == [pytest.approx(0.020)]
+    assert _periods(c) == [2]
+
+
+def test_bot_high_rate_step_not_blocked_by_tolerance_and_uses_120d():
+    now = time.time() * 1000
+    book = [_row(0.0005, 900000)]  # 深度价 0.05,低于挂价
+    c = FakeClient(offers=[_offer(1, 0.1500, 61, now, period=120)], book=book, frr=0.0004)
+    run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
+    assert c.cancelled == [1]
+    assert _rates(c) == [pytest.approx(0.1493)]
+    assert _periods(c) == [120]
+
+
+def test_bot_step_stops_when_offer_at_or_below_depth():
+    now = time.time() * 1000
+    c = FakeClient(offers=[_offer(1, 0.0310, 300, now)], book=DEPTH_BOOK_USD, frr=0.0003)
+    run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
+    assert c.cancelled == []
+    c2 = FakeClient(offers=[_offer(2, 0.0290, 300, now, period=4)], book=DEPTH_BOOK_USD, frr=0.0003)
+    run_currency(c2, "USD", dict(USD), dry_run=False, verbose=False)
+    assert c2.cancelled == []
+
+
+def test_bot_steps_even_without_fresh_30d_trades_and_when_book_fails():
+    now = time.time() * 1000
+    c = FakeClient(offers=[_offer(1, 0.0360, 65, now)], book=DEPTH_BOOK_USD, trades_empty=True)
+    run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
+    assert _rates(c) == [pytest.approx(0.0353)]
+
+    c2 = FakeClient(offers=[_offer(2, 0.0260, 65, now, period=4)], book_fail=True, trades_empty=True)
+    run_currency(c2, "USD", dict(USD), dry_run=False, verbose=False)
+    # 深度价取不到:仍按时间降 0.0007,且穿过旧的 0.026 停顿
+    assert _rates(c2) == [pytest.approx(0.0253)]
+    assert _periods(c2) == [4]
+
+
+def test_bot_does_not_step_before_60_minutes():
+    now = time.time() * 1000
+    c = FakeClient(offers=[_offer(1, 0.0400, 45, now)], book=DEPTH_BOOK_USD)
+    run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
+    assert c.cancelled == []
+
+
+def test_bot_repriced_offer_waits_another_60_minutes(monkeypatch):
+    now = time.time() * 1000
+    c = FakeClient(offers=[_offer(1, 0.0400, 90, now)], book=DEPTH_BOOK_USD)
+    run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
+    assert _rates(c) == [pytest.approx(0.0393)]
+    new_id = c._next
+    # 交易所上的新单创建于刚才
+    c.offers = [_offer(new_id, 0.0393, 0, time.time() * 1000)]
+    c.submitted.clear()
+    c.cancelled.clear()
+    run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
+    assert c.cancelled == []
+
+
+def test_bot_unused_loan_recall_spread_and_credits_untouched():
+    loans = [
+        _loan(11, 0.0240),  # 深度 0.031 >= 0.026 → 收回
+        _loan(12, 0.0295),  # 0.031 < 0.0315 → 保留,即使 < 0.026? 否,这里高于
+        _loan(13, 0.0250),  # 0.031 >= 0.027 → 收回
+    ]
+    credits = [_loan(21, 0.0100)]
+    c = FakeClient(loans=loans, credits=credits, book=DEPTH_BOOK_USD)
+    run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
+    assert sorted(c.closed) == [11, 13]
+
+    # 市场深度价低:贷款 0.024 < 0.026 但深度价 0.022 没高出 0.002 → 不收回
+    low_book = [_row(0.00022, 900000)]
+    c2 = FakeClient(loans=[_loan(31, 0.0240)], credits=credits, book=low_book)
+    run_currency(c2, "USD", dict(USD), dry_run=False, verbose=False)
+    assert c2.closed == []
+
+    # 深度价取不到 → 不收回
+    c3 = FakeClient(loans=[_loan(41, 0.0100)], book_fail=True)
+    run_currency(c3, "USD", dict(USD), dry_run=False, verbose=False)
+    assert c3.closed == []
+
+
+def test_bot_ust_uses_80k_depth_target():
+    # 累计:0.025 → 50k, 0.028 → 90k, 0.033 → 900k
+    book = [_row(0.00025, 50000), _row(0.00028, 40000), _row(0.00033, 810000)]
+    c = FakeClient(book=book, frr=0.0001, available=500)
+    run_currency(c, "UST", dict(UST), dry_run=False, verbose=False)
+    assert _rates(c) == [pytest.approx(0.028)]
+
+    c2 = FakeClient(book=book, frr=0.0001, available=500)
+    run_currency(c2, "USD", dict(USD), dry_run=False, verbose=False)
+    assert _rates(c2) == [pytest.approx(0.033)]

@@ -1,4 +1,4 @@
-"""近 1 小时无 30 天期成交(bands_mode=cached/none)时,既有挂单仍按时间阶梯降价。
+"""近 1 小时无 30 天期成交(bands_mode=cached/none)时,既有挂单仍按时间降价(深度价不可用时也不冻结)。
 
 执行: python -m pytest -q
 """
@@ -37,9 +37,10 @@ def _offer(oid: int, rate_pct: float, age_min: float, now_ms: float, period: int
 
 
 class FakeClient:
-    def __init__(self, offers, trades_mode: str):
+    def __init__(self, offers, trades_mode: str, book=None):
         self.offers = offers
         self.trades_mode = trades_mode  # "fresh" | "empty"
+        self.book = book
         self.submitted: list[dict] = []
         self.cancelled: list[int] = []
         self._next_id = 9000
@@ -73,6 +74,8 @@ class FakeClient:
             # 只有 2 天期成交 → 30 天期成交带为空 → cached / none
             return [[2, int(now_ms - 60_000), -500.0, LOW_BOOK_RATE, 2]]
         if path.startswith("book/"):
+            if self.book is not None:
+                return self.book
             return [[LOW_BOOK_RATE, 30, 1, 1e6], [LOW_BOOK_RATE, 30, -1, 1e6]]
         if path.startswith("candles/"):
             return []
@@ -114,18 +117,20 @@ def _submitted_rates(client) -> list[float]:
 
 @pytest.mark.parametrize("mode", ["cached", "none", "fresh"])
 def test_offer_aged_over_2h_steps_down_regardless_of_bands_mode(mode):
+    # 深度价不可用(订单簿只有廉价档但累计目标存在;这里簿的正数档 0.013 < 挂价),
+    # 挂满 60 分钟后降 0.0007,且不依赖 30 天期成交。
     now_ms = time.time() * 1000
     client = _prepare(mode, [_offer(1, 0.0359751, 130, now_ms)])
     _run(client)
     assert client.cancelled == [1]
-    assert _submitted_rates(client) == [pytest.approx(0.0349751, abs=1e-7)]
+    assert _submitted_rates(client) == [pytest.approx(0.0352751, abs=1e-7)]
     assert int(client.submitted[0]["period"]) == 30
 
 
 @pytest.mark.parametrize("mode", ["cached", "none"])
 def test_offer_under_2h_is_left_alone_when_not_fresh(mode):
     now_ms = time.time() * 1000
-    client = _prepare(mode, [_offer(1, 0.0359751, 60, now_ms)])
+    client = _prepare(mode, [_offer(1, 0.0359751, 30, now_ms)])
     _run(client)
     assert client.cancelled == []
     assert client.submitted == []
@@ -136,34 +141,26 @@ def test_one_step_per_reprice_even_if_many_steps_overdue(mode):
     now_ms = time.time() * 1000
     client = _prepare(mode, [_offer(1, 0.0340178, 6 * 60, now_ms)])
     _run(client)
-    assert _submitted_rates(client) == [pytest.approx(0.0330178, abs=1e-7)]
+    assert _submitted_rates(client) == [pytest.approx(0.0340178 - 0.0007, abs=1e-7)]
 
 
 @pytest.mark.parametrize("mode", ["cached", "none"])
-def test_floor_026_is_respected_when_not_fresh(mode):
+def test_floor_020_is_respected_when_not_fresh(mode):
     now_ms = time.time() * 1000
-    client = _prepare(mode, [_offer(1, 0.0265, 130, now_ms)])
+    client = _prepare(mode, [_offer(1, 0.0204, 130, now_ms, period=2)])
     _run(client)
-    assert _submitted_rates(client) == [pytest.approx(0.026, abs=1e-9)]
-    assert int(client.submitted[0]["period"]) == 7  # 0.024~0.03 → 7 天
+    assert _submitted_rates(client) == [pytest.approx(0.020, abs=1e-9)]
+    assert int(client.submitted[0]["period"]) == 2
 
 
 @pytest.mark.parametrize("mode", ["cached", "none"])
-def test_at_floor_under_24h_stays_026(mode):
+def test_at_floor_020_never_drops_lower_even_after_24h(mode):
     now_ms = time.time() * 1000
-    client = _prepare(mode, [_offer(1, 0.026, 10 * 60, now_ms, period=7)])
+    client = _prepare(mode, [_offer(1, 0.020, 25 * 60, now_ms, period=2)])
     _run(client)
     assert client.cancelled == []
     assert client.submitted == []
-
-
-@pytest.mark.parametrize("mode", ["cached", "none"])
-def test_at_floor_over_24h_drops_to_025_never_lower(mode):
-    now_ms = time.time() * 1000
-    client = _prepare(mode, [_offer(1, 0.026, 25 * 60, now_ms, period=7)])
-    _run(client)
-    assert _submitted_rates(client) == [pytest.approx(0.025, abs=1e-9)]
-    client2 = _prepare(mode, [_offer(2, 0.025, 60 * 60, now_ms, period=7)])
+    client2 = _prepare(mode, [_offer(2, 0.020, 60 * 60, now_ms, period=2)])
     _run(client2)
     assert client2.cancelled == []
     assert client2.submitted == []
@@ -183,7 +180,7 @@ def test_no_orderbook_clearing_or_market_switch_when_not_fresh(mode, monkeypatch
     monkeypatch.setattr(bot, "restore_long_market", boom)
     _run(client)
     rates = _submitted_rates(client)
-    assert rates == [pytest.approx(0.0349751, abs=1e-7)]
+    assert rates == [pytest.approx(0.0352751, abs=1e-7)]
     assert all(r > LOW_BOOK_RATE * 100 for r in rates)
 
 
@@ -196,14 +193,15 @@ def test_new_funds_still_start_at_frr_when_not_fresh(mode):
     _run(client)
     rates = _submitted_rates(client)
     assert len(rates) == 23
+    # 深度价 = 订单簿正数档 0.013 < FRR,起挂取 FRR
     assert all(r == pytest.approx(FRR * 100, abs=1e-7) for r in rates)
 
 
 @pytest.mark.parametrize("mode", ["cached", "none"])
 def test_short_period_offer_at_floor_not_churned_by_cached_band(mode):
-    """7 天期、0.026 未满 24h 的单:缓存里有 30 天带也不能触发改挂回长天期。"""
+    """4 天期、已在深度价下方的单:缓存里有 30 天带也不能触发改挂回长天期。"""
     now_ms = time.time() * 1000
-    client = _prepare(mode, [_offer(1, 0.026, 3 * 60, now_ms, period=7)])
+    client = _prepare(mode, [_offer(1, 0.026, 30, now_ms, period=4)])
     _run(client)
     assert client.cancelled == []
     assert client.submitted == []

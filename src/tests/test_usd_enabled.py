@@ -18,18 +18,30 @@ def test_usd_and_ust_both_enabled():
     assert cur["USD"]["enabled"] is True
 
 
-def test_usd_params_identical_to_ust():
+def test_usd_and_ust_independent_configs_with_new_strategy():
     cur = _config()["currencies"]
-    assert cur["USD"] == cur["UST"]
-    usd = cur["USD"]
-    assert usd["rate_step_pct"] == 0.001
-    assert usd["rate_step_minutes"] == 120
-    assert usd["min_daily_rate_pct"] == 0.026
-    assert usd["absolute_min_daily_rate_pct"] == 0.025
-    assert usd["floor_hold_minutes"] == 1440
-    assert usd["max_offer_size"] == 500
-    assert usd["min_offer_size"] == 150
-    assert usd["min_dust_consolidate_size"] == 5.0
+    usd, ust = cur["USD"], cur["UST"]
+    # 两套独立配置:除深度门槛外初期参数相同
+    assert usd["ask_depth_target"] == 800000
+    assert ust["ask_depth_target"] == 80000
+    assert {k: v for k, v in usd.items() if k != "ask_depth_target"} == \
+        {k: v for k, v in ust.items() if k != "ask_depth_target"}
+    for c in (usd, ust):
+        assert c["enabled"] is True
+        assert c["reserve_amount"] == 0
+        assert c["max_lend_amount"] == 0
+        assert c["rate_step_pct"] == 0.0007
+        assert c["rate_step_minutes"] == 60
+        assert c["min_daily_rate_pct"] == 0.020
+        assert c["absolute_min_daily_rate_pct"] == 0.020
+        assert c["floor_hold_minutes"] == 0
+        assert c["max_period_days"] == 120
+        assert c["unused_recall_spread_pct"] == 0.002
+        assert c["max_offer_size"] == 500
+        assert c["min_offer_size"] == 150
+        assert c["num_ladder_steps"] == 1
+        assert c["consolidate_dust"] is True
+        assert c["min_dust_consolidate_size"] == 5.0
 
 
 def test_publish_includes_enabled_usd_and_ust_with_frr(monkeypatch, tmp_path):
