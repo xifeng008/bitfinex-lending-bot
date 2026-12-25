@@ -453,7 +453,6 @@ main { max-width: 600px; margin: 0 auto; padding: 14px var(--pad) 8px; }
 .frr-cell .v { margin-top: 3px; font-weight: 700; font-size: 13.5px; color: var(--text); }
 .frr-cell .v.diff-pos, .frr-cmp-rows dd.diff-pos { color: var(--mint-bright); }
 .frr-cell .v.diff-neg, .frr-cmp-rows dd.diff-neg { color: var(--sand); }
-.frr-note { margin-top: 10px; color: var(--muted); font-size: 12px; line-height: 1.5; }
 
 #frrCard.all-mode .frr-main, #frrCard.all-mode .frr-grid, #frrCard.all-mode .frr-gauge { display: none; }
 .frr-compare[hidden] { display: none; }

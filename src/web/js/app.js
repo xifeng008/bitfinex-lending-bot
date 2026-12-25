@@ -591,7 +591,6 @@ function renderMaturityStrip(hostId, items, total) {
 }
 
 // ===== 合并视图:「全部 (USDT+USD)」 =====
-const STRATEGY_NOTE = "新挂单起挂价 = max(min(FRR, 0.045%), 累计卖盘深度价, 0.020%/日)，FRR 封顶 0.045%，深度价更高则按深度价；USDT 看卖盘累计 10 万、USD 看卖盘累计 50 万；未成交时每 40 分钟降 0.0008%/日，降到深度价即停，绝不低于 0.020%/日；天期按挂单利率分 2 / 4 / 30 / 60 / 120 天；已撮合的贷款不做收回。";
 const ALL_KEY = "ALL";
 const ALL_UNIT = "USD";
 const CCY_ORDER = ["UST", "USD"];
@@ -740,10 +739,6 @@ function renderMarketCards(d, unit) {
   if (d._all) {
     set("frrTitle", "牌价 FRR 对比");
     if (gaugeEl) { gaugeEl.hidden = true; gaugeEl.innerHTML = ""; }
-    set("frrNote", esc(STRATEGY_NOTE + d._parts.map(p => {
-      const n = (p.offerList || []).length;
-      return `${displayCcy(p.key)} 挂单 ${n} 笔、闲置 ${maskAmt(p.available, 2)}`;
-    }).join("；") + "。" + (d._parts.some(p => !(p.frr && Number(p.frr.daily_pct) > 0)) ? " 部分币种 FRR 暂未取到。" : "")));
   } else {
     set("frrTitle", `${esc(unit)} 牌价 FRR`);
     set("frrRate", frrDaily != null ? `${frrDaily.toFixed(4)}%<small>/日</small>` : "–");
@@ -777,22 +772,6 @@ function renderMarketCards(d, unit) {
     }
     const amtAvail = frr && frr.amount_available != null ? Number(frr.amount_available) : null;
     set("frrAmount", amtAvail != null && isFinite(amtAvail) ? `${fmt(amtAvail, 0)} ${esc(unit)}` : "–");
-
-    const offerTotal = offers.reduce((s, o) => s + (Number(o.amount) || 0), 0);
-    let note;
-    if (offers.length) {
-      const rates = offers.map(o => Number(o.rate_pct) || 0).filter(x => x > 0);
-      const lo = rates.length ? Math.min(...rates) : null;
-      const hi = rates.length ? Math.max(...rates) : null;
-      const rateText = lo == null ? "" : (lo.toFixed(4) === hi.toFixed(4)
-        ? `，利率 ${lo.toFixed(4)}%/日`
-        : `，利率 ${lo.toFixed(4)}%–${hi.toFixed(4)}%/日`);
-      note = `${STRATEGY_NOTE}当前挂单 ${offers.length} 笔，合计 ${maskAmt(offerTotal, 2)} ${unit}${rateText}；闲置 ${maskAmt(available, 2)} ${unit}。`;
-    } else {
-      note = `${STRATEGY_NOTE}当前没有挂单，闲置 ${maskAmt(available, 2)} ${unit}。`;
-    }
-    if (frrDaily == null) note += " FRR 暂未取到。";
-    set("frrNote", esc(note));
   }
 
   lastPosCtx = { d, unit };
