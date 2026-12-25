@@ -1,137 +1,380 @@
 <!DOCTYPE html>
-<html lang="zh-Hant">
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>绿叶放贷仪表板 🍃</title>
+<title>绿叶放贷 · 本地实时看板</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#080c0a">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
 <style>
-  :root { --green: #16a34a; --bg: #0f172a; --card: #1e293b; --text: #e2e8f0; --muted: #94a3b8; }
+  :root {
+    --bg: #080c0a;
+    --surface: #101713;
+    --surface2: #151f19;
+    --inset: #0b110e;
+    --line: rgba(148, 196, 165, 0.14);
+    --line-strong: rgba(148, 196, 165, 0.26);
+    --text: #eff5f1;
+    --text-soft: #cde0d3;
+    --muted: #8aa394;
+    --mint: #4ade80;
+    --mint-bright: #7dffb1;
+    --mint-dim: rgba(74, 222, 128, 0.13);
+    --mint-border: rgba(74, 222, 128, 0.28);
+    --sand: #fbbf24;
+    --sand-dim: rgba(251, 191, 36, 0.13);
+    --rose: #fb7185;
+    --rose-dim: rgba(251, 113, 133, 0.12);
+    --font: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Segoe UI", "Microsoft YaHei", sans-serif;
+  }
   * { box-sizing: border-box; }
-  body { margin: 0; font-family: "Segoe UI", "Microsoft JhengHei", sans-serif; background: var(--bg); color: var(--text); }
-  header { display: flex; align-items: center; gap: 12px; padding: 16px 24px; border-bottom: 1px solid #334155; }
-  h1 { font-size: 20px; margin: 0; flex: 1; }
-  select, button { background: var(--card); color: var(--text); border: 1px solid #334155; border-radius: 8px; padding: 8px 12px; font-size: 14px; cursor: pointer; }
-  main { max-width: 1100px; margin: 0 auto; padding: 24px; }
-  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
-  .card { background: var(--card); border-radius: 12px; padding: 16px; }
-  .card .label { color: var(--muted); font-size: 13px; }
-  .card .value { font-size: 22px; font-weight: 600; margin-top: 6px; }
-  .card .sub { color: var(--muted); font-size: 12px; margin-top: 4px; }
-  .green { color: var(--green); }
-  section { margin-top: 28px; }
-  h2 { font-size: 16px; color: var(--muted); font-weight: 600; }
-  table { width: 100%; border-collapse: collapse; background: var(--card); border-radius: 12px; overflow: hidden; }
-  th, td { padding: 10px 14px; text-align: right; font-size: 14px; }
-  th { background: #263548; color: var(--muted); font-weight: 500; }
+  body {
+    margin: 0; min-height: 100vh;
+    font-family: var(--font);
+    color: var(--text);
+    background:
+      radial-gradient(740px 320px at 15% -90px, rgba(74, 222, 128, 0.15), transparent 62%),
+      radial-gradient(520px 280px at 105% 6%, rgba(56, 189, 248, 0.08), transparent 58%),
+      var(--bg);
+    font-feature-settings: "tnum" 1, "zero" 1;
+    -webkit-font-smoothing: antialiased;
+  }
+  button, select { font: inherit; color: var(--text); }
+  button { cursor: pointer; }
+  header {
+    position: sticky; top: 0; z-index: 20;
+    background: rgba(8, 12, 10, 0.85);
+    backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+    border-bottom: 1px solid var(--line);
+  }
+  .head-in {
+    max-width: 1160px; margin: 0 auto; padding: 12px 20px;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .mark {
+    width: 36px; height: 36px; border-radius: 12px;
+    display: grid; place-items: center; color: #052e16;
+    background: linear-gradient(145deg, #86efac, #22c55e);
+    box-shadow: 0 6px 18px rgba(74, 222, 128, 0.25);
+  }
+  .brand h1 { font-size: 16px; font-weight: 700; margin: 0; }
+  .brand p { font-size: 11.5px; color: var(--muted); margin: 1px 0 0; }
+  .tools { display: flex; align-items: center; gap: 8px; }
+  .pills {
+    display: inline-flex; gap: 2px; padding: 3px;
+    background: var(--surface); border: 1px solid var(--line); border-radius: 999px;
+  }
+  .pill {
+    border: 0; background: transparent; color: var(--muted);
+    border-radius: 999px; padding: 6px 11px; font-size: 12px; font-weight: 600;
+    transition: background 0.15s ease, color 0.15s ease;
+  }
+  .pill:hover { color: var(--text); }
+  .pill.on { background: var(--mint-dim); color: var(--mint-bright); box-shadow: inset 0 0 0 1px var(--mint-border); }
+  .sr-select { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); }
+  .tool-btn {
+    width: 36px; height: 36px; padding: 0; border-radius: 999px;
+    display: inline-grid; place-items: center;
+    background: var(--surface); border: 1px solid var(--line); color: var(--muted);
+    transition: border-color 0.15s ease, color 0.15s ease;
+  }
+  .tool-btn:hover { color: var(--text); border-color: var(--line-strong); }
+  .tool-btn .ico-eye-off { display: none; }
+  .tool-btn[aria-pressed="true"] { color: var(--sand); border-color: rgba(251, 191, 36, 0.35); background: var(--sand-dim); }
+  .tool-btn[aria-pressed="true"] .ico-eye { display: none; }
+  .tool-btn[aria-pressed="true"] .ico-eye-off { display: block; }
+  .refresh-btn {
+    min-height: 36px; padding: 0 13px; border-radius: 999px;
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 12.5px; font-weight: 700;
+    background: linear-gradient(180deg, rgba(74, 222, 128, 0.15), rgba(74, 222, 128, 0.06));
+    border: 1px solid var(--mint-border); color: var(--mint);
+  }
+  .refresh-btn.busy .sym { animation: spin 0.8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  main { max-width: 1160px; margin: 0 auto; padding: 20px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+  .card {
+    background: var(--surface); border: 1px solid var(--line);
+    border-radius: 20px; padding: 16px 18px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+    transition: border-color 0.16s ease;
+  }
+  .card:hover { border-color: var(--line-strong); }
+  .card.hero-card {
+    background:
+      radial-gradient(280px 140px at 90% -10%, rgba(74, 222, 128, 0.14), transparent 70%),
+      linear-gradient(175deg, #142018 0%, #0e1611 100%);
+    border-color: var(--line-strong);
+  }
+  .card .label { color: var(--muted); font-size: 12px; font-weight: 600; }
+  .card .value {
+    font-size: 24px; font-weight: 700; margin-top: 7px;
+    letter-spacing: -0.02em; font-variant-numeric: tabular-nums;
+  }
+  .card .sub { color: var(--muted); font-size: 12px; margin-top: 5px; }
+  .green { color: var(--mint-bright); }
+
+  section {
+    margin-top: 18px; background: var(--surface); border: 1px solid var(--line);
+    border-radius: 22px; padding: 16px 18px;
+  }
+  .sec-h { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
+  h2 { font-size: 14.5px; color: var(--text); font-weight: 700; margin: 0; }
+  .chips { display: inline-flex; gap: 2px; padding: 2px; background: var(--inset); border: 1px solid var(--line); border-radius: 999px; }
+  .chip { border: 0; background: transparent; color: var(--muted); border-radius: 999px; padding: 4px 10px; font-size: 11.5px; font-weight: 600; }
+  .chip.on { background: linear-gradient(180deg, #86efac, #4ade80); color: #052e16; font-weight: 700; }
+  #chartWrap { height: 280px; }
+
+  .table-wrap { overflow: auto; border: 1px solid var(--line); border-radius: 14px; }
+  table { width: 100%; border-collapse: collapse; min-width: 520px; }
+  th, td { padding: 10px 14px; text-align: right; font-size: 13px; font-variant-numeric: tabular-nums; }
+  th { background: var(--surface2); color: var(--muted); font-weight: 600; }
   th:first-child, td:first-child { text-align: left; }
-  tr + tr td { border-top: 1px solid #2c3d52; }
-  .empty { color: var(--muted); padding: 18px; text-align: center; }
-  #chartWrap { background: var(--card); border-radius: 12px; padding: 16px; height: 280px; }
-  #error { color: #f87171; margin-top: 12px; white-space: pre-wrap; }
-  .badge { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: #14532d; color: #86efac; }
-  .badge.idle { background: #334155; color: var(--muted); }
-  footer { color: var(--muted); font-size: 12px; text-align: center; padding: 20px; }
+  tr + tr td { border-top: 1px solid var(--line); }
+  tbody tr:hover { background: rgba(74, 222, 128, 0.04); }
+  .empty { color: var(--muted); padding: 20px; text-align: center; font-size: 13px; border: 1px dashed var(--line-strong); border-radius: 14px; }
+  #error {
+    display: none; margin: 14px 0 0; padding: 12px 14px; border-radius: 14px;
+    background: var(--rose-dim); border: 1px solid rgba(251, 113, 133, 0.28);
+    color: var(--rose); font-size: 13px; white-space: pre-wrap;
+  }
+  #error.show { display: block; }
+  .badge { font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 999px; background: var(--mint-dim); color: var(--mint-bright); }
+  .badge.idle { background: var(--surface2); color: var(--muted); }
+  footer { color: var(--muted); font-size: 12px; text-align: center; padding: 22px 16px; }
 </style>
 </head>
 <body>
 <header>
-  <h1>🍃 绿叶放贷仪表板</h1>
-  <select id="ccy"></select>
-  <button onclick="load()">重新整理</button>
+  <div class="head-in">
+    <div class="brand">
+      <div class="mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z"/>
+          <path d="M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12"/>
+        </svg>
+      </div>
+      <div>
+        <h1>绿叶放贷</h1>
+        <p>本地直连 Bitfinex API · 实时看板</p>
+      </div>
+    </div>
+    <div class="tools">
+      <div class="pills" id="ccyPills" role="tablist" aria-label="选择币种"></div>
+      <select id="ccy" class="sr-select" aria-label="选择币种"></select>
+      <button type="button" class="tool-btn" id="privacyBtn" onclick="togglePrivacy()" title="隐藏/显示金额" aria-pressed="false">
+        <svg class="ico-eye" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+        <svg class="ico-eye-off" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" x2="22" y1="2" y2="22"/></svg>
+      </button>
+      <button type="button" class="refresh-btn" id="refreshBtn" onclick="load(true)">
+        <svg class="sym" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
+        <span>刷新</span>
+      </button>
+    </div>
+  </div>
 </header>
+
 <main>
   <div class="cards">
-    <div class="card"><div class="label">Funding 钱包总额</div><div class="value" id="balance">–</div><div class="sub" id="available"></div></div>
-    <div class="card"><div class="label">放贷中(已成交)</div><div class="value green" id="lentTotal">–</div><div class="sub" id="lentRate"></div></div>
-    <div class="card"><div class="label">今日利息</div><div class="value green" id="today">–</div><div class="sub" id="d7"></div></div>
-    <div class="card"><div class="label">近 30 日利息</div><div class="value green" id="d30">–</div><div class="sub" id="estApr"></div></div>
+    <div class="card hero-card"><div class="label">Funding 钱包总额</div><div class="value" id="balance">–</div><div class="sub" id="available"></div></div>
+    <div class="card"><div class="label">放贷中（已成交）</div><div class="value green" id="lentTotal">–</div><div class="sub" id="lentRate"></div></div>
+    <div class="card"><div class="label">今日实领利息</div><div class="value green" id="today">–</div><div class="sub" id="d7"></div></div>
+    <div class="card"><div class="label">近 30 日实领</div><div class="value" id="d30">–</div><div class="sub" id="estApr"></div></div>
   </div>
-  <div id="error"></div>
+  <div id="error" role="alert"></div>
+
   <section>
-    <h2>每日利息(近 60 天)</h2>
+    <div class="sec-h">
+      <h2>每日实领利息（近 60 天）</h2>
+      <div class="chips" id="chartTypeChips">
+        <button type="button" class="chip on" data-type="line">折线</button>
+        <button type="button" class="chip" data-type="bar">柱状</button>
+      </div>
+    </div>
     <div id="chartWrap"><canvas id="chart"></canvas></div>
   </section>
+
   <section>
-    <h2>放贷中部位</h2>
+    <div class="sec-h"><h2>放贷中部位</h2><span class="sub" id="lentCount"></span></div>
     <div id="lentTable"></div>
   </section>
+
   <section>
-    <h2>挂单中(等待成交)</h2>
+    <div class="sec-h"><h2>挂单中（等待成交）</h2><span class="sub" id="offerCount"></span></div>
     <div id="offerTable"></div>
   </section>
 </main>
-<footer>资料直接来自 Bitfinex API,每 60 秒自动更新 · 更新时间 <span id="updated">–</span></footer>
+
+<footer>数据直接来自 Bitfinex API，每 60 秒自动更新 · 更新时间 <span id="updated">–</span></footer>
+
 <script>
-let chart;
+let chart, lastData = null, chartType = "line";
+let privacyMode = false;
+try { privacyMode = localStorage.getItem("leaf_privacy") === "1"; } catch (_) {}
+const MASK = "••••";
 const fmt = (n, d = 2) => Number(n).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
-const ts = ms => ms ? new Date(ms).toLocaleString("zh-TW", { hour12: false }) : "–";
+const maskAmt = (n, d = 2) => (privacyMode ? MASK : fmt(n, d));
+const maskSigned = (n, d = 2) => (privacyMode ? MASK : "+" + fmt(n, d));
+const displayCcy = c => (c === "UST" ? "USDT" : c);
+const ts = ms => ms ? new Date(ms).toLocaleString("zh-CN", { hour12: false }) : "–";
+
+function syncPrivacyBtn() {
+  const b = document.getElementById("privacyBtn");
+  if (b) b.setAttribute("aria-pressed", privacyMode ? "true" : "false");
+}
+function togglePrivacy() {
+  privacyMode = !privacyMode;
+  try { localStorage.setItem("leaf_privacy", privacyMode ? "1" : "0"); } catch (_) {}
+  syncPrivacyBtn();
+  if (lastData) renderData(lastData);
+}
+syncPrivacyBtn();
+
+document.getElementById("chartTypeChips").addEventListener("click", e => {
+  const btn = e.target.closest(".chip");
+  if (!btn || btn.dataset.type === chartType) return;
+  chartType = btn.dataset.type;
+  document.querySelectorAll("#chartTypeChips .chip").forEach(b => b.classList.toggle("on", b.dataset.type === chartType));
+  if (lastData) renderChart(lastData);
+});
 
 function table(headers, rows) {
-  if (!rows.length) return '<div class="card empty">目前没有资料</div>';
-  return `<table><tr>${headers.map(h => `<th>${h}</th>`).join("")}</tr>` +
-    rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join("")}</tr>`).join("") + "</table>";
+  if (!rows.length) return '<div class="empty">目前没有数据</div>';
+  return `<div class="table-wrap"><table><thead><tr>${headers.map(h => `<th>${h}</th>`).join("")}</tr></thead><tbody>` +
+    rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join("")}</tr>`).join("") + "</tbody></table></div>";
 }
 
-async function load() {
-  const ccy = document.getElementById("ccy").value;
-  const err = document.getElementById("error");
-  err.textContent = "";
-  let d;
-  try {
-    const r = await fetch("/api/summary?ccy=" + encodeURIComponent(ccy));
-    d = await r.json();
-    if (!r.ok) throw new Error(d.error || r.status);
-  } catch (e) { err.textContent = "读取失败:" + e.message; return; }
+function renderChart(d) {
+  const labels = d.earnings.daily.map(x => x.date.slice(5));
+  const values = d.earnings.daily.map(x => x.amount);
+  const canvas = document.getElementById("chart");
+  const ctx = canvas.getContext("2d");
+  const grad = ctx.createLinearGradient(0, 0, 0, 260);
+  if (chartType === "line") {
+    grad.addColorStop(0, "rgba(74, 222, 128, 0.28)");
+    grad.addColorStop(1, "rgba(74, 222, 128, 0.0)");
+  } else {
+    grad.addColorStop(0, "rgba(125, 255, 177, 0.85)");
+    grad.addColorStop(1, "rgba(34, 197, 94, 0.35)");
+  }
+  if (chart) chart.destroy();
+  chart = new Chart(canvas, {
+    type: chartType,
+    data: {
+      labels,
+      datasets: [{
+        data: values,
+        borderColor: "#4ade80",
+        backgroundColor: grad,
+        fill: chartType === "line",
+        tension: 0.3,
+        borderWidth: chartType === "line" ? 2.2 : 0,
+        borderRadius: chartType === "bar" ? 4 : 0,
+        pointRadius: chartType === "line" ? 2.5 : 0,
+        pointHoverRadius: 5,
+        pointBackgroundColor: "#7dffb1",
+      }],
+    },
+    options: {
+      maintainAspectRatio: false,
+      interaction: { mode: "index", intersect: false },
+      plugins: {
+        legend: { display: false },
+        tooltip: {
+          backgroundColor: "#151f19", titleColor: "#eff5f1", bodyColor: "#7dffb1",
+          borderColor: "rgba(148,196,165,0.28)", borderWidth: 1, displayColors: false, padding: 10,
+          callbacks: { label: c => privacyMode ? MASK : "+" + fmt(c.parsed.y, 4) + " " + displayCcy(d.currency) },
+        },
+      },
+      scales: {
+        x: { ticks: { color: "#8aa394", maxTicksLimit: 12 }, grid: { display: false }, border: { color: "rgba(148,196,165,0.14)" } },
+        y: {
+          beginAtZero: true,
+          ticks: { color: "#8aa394", callback: v => privacyMode ? "••" : "+" + fmt(v, v < 0.1 ? 3 : 2) },
+          grid: { color: "rgba(148,196,165,0.08)" }, border: { display: false },
+        },
+      },
+    },
+  });
+}
 
-  document.getElementById("balance").textContent = fmt(d.balance) + " " + d.currency;
-  document.getElementById("available").textContent = "闲置可挂出:" + fmt(d.available);
-  document.getElementById("lentTotal").textContent = fmt(d.lent.total);
+function renderData(d) {
+  const unit = displayCcy(d.currency);
+  document.getElementById("balance").textContent = maskAmt(d.balance) + " " + unit;
+  document.getElementById("available").textContent = "闲置可挂出：" + maskAmt(d.available) + " " + unit;
+  document.getElementById("lentTotal").textContent = maskAmt(d.lent.total) + " " + unit;
   document.getElementById("lentRate").textContent =
-    d.lent.total ? `加权 ${fmt(d.lent.weighted_rate_pct, 4)}%/日 · 年化 ${fmt(d.lent.apr_pct, 1)}%` : "";
-  document.getElementById("today").textContent = "+" + fmt(d.earnings.today, 4);
-  document.getElementById("d7").textContent = "近 7 日:+" + fmt(d.earnings.d7, 2);
-  document.getElementById("d30").textContent = "+" + fmt(d.earnings.d30, 2);
+    d.lent.total ? `加权 ${fmt(d.lent.weighted_rate_pct, 4)}%/日 · 年化 ${fmt(d.lent.apr_pct, 1)}%（实际 ${fmt(d.lent.apr_pct * 0.85, 1)}%）` : "当前无在贷";
+  document.getElementById("today").textContent = maskSigned(d.earnings.today, 4);
+  document.getElementById("d7").textContent = "近 7 日：" + maskSigned(d.earnings.d7, 2);
+  document.getElementById("d30").textContent = maskSigned(d.earnings.d30, 2);
   document.getElementById("estApr").textContent = "估算年化 " + fmt(d.earnings.est_apr_pct, 1) + "%";
+  document.getElementById("lentCount").textContent = `${d.lent.items.length} 笔`;
+  document.getElementById("offerCount").textContent = `${d.offers.length} 笔`;
 
   document.getElementById("lentTable").innerHTML = table(
-    ["状态", "金额", "日利率", "年化", "天数", "开始", "到期"],
+    ["状态", "金额", "日利率", "年化（实际）", "天数", "开始", "到期"],
     d.lent.items.map(p => [
       p.used ? '<span class="badge">生息中</span>' : '<span class="badge idle">已提供</span>',
-      fmt(p.amount), fmt(p.rate_pct, 4) + "%", fmt(p.apr_pct, 1) + "%",
+      maskAmt(p.amount), fmt(p.rate_pct, 4) + "%",
+      `${fmt(p.apr_pct, 1)}%（${fmt(p.apr_pct * 0.85, 1)}%）`,
       p.period, ts(p.opened_ms), ts(p.expires_ms),
     ]));
 
   document.getElementById("offerTable").innerHTML = table(
     ["挂单时间", "金额", "日利率", "年化", "天数"],
-    d.offers.map(o => [ts(o.created_ms), fmt(o.amount), fmt(o.rate_pct, 4) + "%",
+    d.offers.map(o => [ts(o.created_ms), maskAmt(o.amount), fmt(o.rate_pct, 4) + "%",
                        fmt(o.apr_pct, 1) + "%", o.period]));
 
-  const labels = d.earnings.daily.map(x => x.date.slice(5));
-  const values = d.earnings.daily.map(x => x.amount);
-  if (chart) chart.destroy();
-  chart = new Chart(document.getElementById("chart"), {
-    type: "bar",
-    data: { labels, datasets: [{ data: values, backgroundColor: "#16a34a", borderRadius: 3 }] },
-    options: {
-      maintainAspectRatio: false,
-      plugins: { legend: { display: false } },
-      scales: {
-        x: { ticks: { color: "#94a3b8", maxTicksLimit: 15 }, grid: { display: false } },
-        y: { ticks: { color: "#94a3b8" }, grid: { color: "#2c3d52" } },
-      },
-    },
-  });
-  document.getElementById("updated").textContent = new Date().toLocaleTimeString("zh-TW", { hour12: false });
+  renderChart(d);
+}
+
+async function load(fromBtn) {
+  const ccy = document.getElementById("ccy").value;
+  const err = document.getElementById("error");
+  const btn = document.getElementById("refreshBtn");
+  if (fromBtn && btn) btn.classList.add("busy");
+  err.textContent = ""; err.classList.remove("show");
+  try {
+    const r = await fetch("/api/summary?ccy=" + encodeURIComponent(ccy));
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || r.status);
+    lastData = d;
+    renderData(d);
+    document.getElementById("updated").textContent = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+  } catch (e) {
+    err.textContent = "读取失败：" + e.message;
+    err.classList.add("show");
+  } finally {
+    if (btn) btn.classList.remove("busy");
+  }
 }
 
 async function init() {
   const cfg = await (await fetch("/api/config")).json();
   const sel = document.getElementById("ccy");
-  sel.innerHTML = cfg.currencies.map(c => `<option>${c}</option>`).join("");
-  sel.onchange = load;
+  const pills = document.getElementById("ccyPills");
+  sel.innerHTML = cfg.currencies.map(c => `<option value="${c}">${displayCcy(c)}</option>`).join("");
+  pills.innerHTML = cfg.currencies.map((c, i) =>
+    `<button type="button" class="pill${i === 0 ? " on" : ""}" data-ccy="${c}">${displayCcy(c)}</button>`
+  ).join("");
+  pills.addEventListener("click", e => {
+    const b = e.target.closest(".pill");
+    if (!b || b.dataset.ccy === sel.value) return;
+    sel.value = b.dataset.ccy;
+    pills.querySelectorAll(".pill").forEach(x => x.classList.toggle("on", x.dataset.ccy === sel.value));
+    load(true);
+  });
+  sel.onchange = () => load(true);
   await load();
-  setInterval(load, 60_000);
+  setInterval(() => load(false), 60_000);
 }
 init();
 </script>

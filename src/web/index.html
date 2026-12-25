@@ -4,92 +4,194 @@
 <meta charset="utf-8">
 <title>绿叶放贷 · 资金一览</title>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="dark">
-<meta name="theme-color" content="#0a0f0c">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#090b0d" id="themeMeta">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@500;600;700;800&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
 <link rel="stylesheet" href="css/app.css" />
-
 </head>
-<body>
+<body class="loading" data-mtab="overview">
 <header class="top">
   <div class="top-main">
     <div class="brand">
-      <div class="mark" aria-hidden="true">🍃</div>
+      <div class="mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z"/>
+          <path d="M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12"/>
+        </svg>
+      </div>
       <div>
         <h1>绿叶放贷</h1>
         <p>资金一览 · 个人看板</p>
       </div>
     </div>
+    <nav class="mod-nav" id="modNav" role="tablist" aria-label="看板模块">
+      <button type="button" class="mod-tab on" data-mod="overview" role="tab" aria-selected="true">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="9"/>
+          <circle cx="12" cy="12" r="3"/>
+        </svg>
+        <span>总览</span>
+      </button>
+      <button type="button" class="mod-tab" data-mod="positions" role="tab" aria-selected="false">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 2L2 7l10 5 10-5-10-5Z"/>
+          <path d="M2 17l10 5 10-5"/>
+          <path d="M2 12l10 5 10-5"/>
+        </svg>
+        <span>仓位</span>
+      </button>
+      <button type="button" class="mod-tab" data-mod="earnings" role="tab" aria-selected="false">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/>
+          <polyline points="16 7 22 7 22 13"/>
+        </svg>
+        <span>收益</span>
+      </button>
+    </nav>
     <div class="tools">
-      <select id="ccy" class="ccy" aria-label="选择币种"></select>
+      <div class="ccy-pills" id="ccyPills" role="tablist" aria-label="选择币种"></div>
+      <select id="ccy" class="ccy sr-select" aria-label="选择币种"></select>
+      <button type="button" class="tool-btn" id="themeBtn" onclick="toggleTheme()" title="切换浅色/深色主题" aria-label="切换主题">
+        <svg class="ico-sun" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="4"/>
+          <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+        </svg>
+        <svg class="ico-moon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
+        </svg>
+      </button>
+      <button type="button" class="tool-btn" id="privacyBtn" onclick="togglePrivacy()" title="隐藏/显示金额" aria-label="切换隐私模式" aria-pressed="false">
+        <svg class="ico-eye" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/>
+          <circle cx="12" cy="12" r="3"/>
+        </svg>
+        <svg class="ico-eye-off" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/>
+          <path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/>
+          <path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/>
+          <line x1="2" x2="22" y1="2" y2="22"/>
+        </svg>
+      </button>
       <button type="button" class="refresh-btn" id="refreshBtn" onclick="refresh(true)" title="重新读取看板数据" aria-label="刷新数据">
-        <span class="sym" aria-hidden="true">↻</span><span class="txt">刷新</span>
+        <svg class="sym" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/>
+          <path d="M21 3v5h-5"/>
+        </svg>
+        <span class="txt">刷新</span>
       </button>
     </div>
   </div>
-  <div class="status-line" id="statusLine">同步中…</div>
+  <div class="status-line" id="statusLine"><span class="skel skel-line"></span></div>
 </header>
 
 <main>
-  <div id="error"></div>
+  <div id="error" role="alert"></div>
 
   <div id="view-overview" class="view">
-    <div class="desk">
-      <div>
-        <section class="hero">
-          <div class="hero-top">
-            <div class="eyebrow"><b id="heroCcy">USDT</b>资金钱包</div>
-            <div class="chip-soft" id="heroShare">–</div>
-          </div>
-          <div class="balance" id="heroTotal">–<span class="balance-unit" id="heroUnit"></span></div>
-          <div class="earn-line" id="heroSub"></div>
-          <div class="hero-split" id="heroSplit" hidden></div>
-          <div class="alloc" id="alloc"></div>
-          <div class="bar" id="allocBar" aria-hidden="true"></div>
-        </section>
-        <section class="kpis" id="kpis"></section>
-        <section class="fill-card" id="frrCard">
-          <div class="fill-h"><h2 id="frrTitle">USDT 牌价 FRR</h2><span class="tag" id="frrTag">Bitfinex 公开牌价</span></div>
-          <div class="frr-main">
-            <div class="frr-rate" id="frrRate">–</div>
-            <div class="frr-apr">年化<b id="frrApr">–</b></div>
-          </div>
-          <div class="frr-grid">
-            <div class="frr-cell"><div class="k">你的在贷加权</div><div class="v" id="frrWeighted">–</div></div>
-            <div class="frr-cell"><div class="k">相对 FRR</div><div class="v" id="frrDiff">–</div></div>
-            <div class="frr-cell"><div class="k">FRR 可借量</div><div class="v" id="frrAmount">–</div></div>
-            <div class="frr-cell"><div class="k">挂单起始</div><div class="v">跟随 FRR</div></div>
-          </div>
-          <div class="frr-compare" id="frrCompare" hidden></div>
-          <div class="frr-note" id="frrNote"></div>
-        </section>
-        <section class="fill-card" id="posCard">
-          <div class="fill-h"><h2>在贷仓位 · 按利率</h2><span class="tag" id="posCount">–</span></div>
-          <div class="pos-wrap">
-            <table class="pos-table" id="posTable"></table>
-          </div>
-          <div class="pos-foot"><span>在贷合计</span><span id="posTotal">–</span></div>
-        </section>
+    <div class="mod-pane" data-mod="overview">
+      <div class="overview-grid">
+        <div class="ov-main">
+          <section class="hero">
+            <div class="hero-top">
+              <div class="eyebrow"><b id="heroCcy">USDT</b>资金钱包</div>
+              <div class="chip-soft" id="heroShare">–</div>
+            </div>
+            <div class="balance" id="heroTotal">–<span class="balance-unit" id="heroUnit"></span></div>
+            <div class="earn-line" id="heroSub"></div>
+            <div class="hero-split" id="heroSplit" hidden></div>
+            <div class="alloc" id="alloc"></div>
+            <div class="bar" id="allocBar" aria-hidden="true"></div>
+            <div class="bar-legend" id="allocLegend" hidden></div>
+          </section>
+
+          <section class="kpis" id="kpis"></section>
+        </div>
+
+        <div class="ov-side">
+          <section class="fill-card" id="frrCard">
+            <div class="fill-h"><h2 id="frrTitle">USDT 牌价 FRR</h2><span class="tag" id="frrTag">Bitfinex 公开牌价</span></div>
+            <div class="frr-main">
+              <div class="frr-rate" id="frrRate">–</div>
+              <div class="frr-apr">年化<b id="frrApr">–</b></div>
+            </div>
+            <div class="frr-gauge" id="frrGauge" hidden></div>
+            <div class="frr-grid">
+              <div class="frr-cell"><div class="k">你的在贷加权</div><div class="v" id="frrWeighted">–</div></div>
+              <div class="frr-cell"><div class="k">相对 FRR</div><div class="v" id="frrDiff">–</div></div>
+              <div class="frr-cell"><div class="k">FRR 可借量</div><div class="v" id="frrAmount">–</div></div>
+              <div class="frr-cell"><div class="k">挂单起始</div><div class="v">跟随 FRR</div></div>
+            </div>
+            <div class="frr-compare" id="frrCompare" hidden></div>
+            <div class="frr-note" id="frrNote"></div>
+          </section>
+        </div>
       </div>
-      <div>
-        <section class="panel earn-panel">
+    </div>
+
+    <div class="mod-pane mod-single" data-mod="positions">
+      <section class="fill-card" id="posCard">
+        <div class="fill-h pos-head">
+          <div class="pos-title-wrap">
+            <h2 id="posTitle">在贷仓位 · 按利率</h2>
+            <span class="tag" id="posCount">–</span>
+          </div>
+          <div class="chips pos-tabs" id="posTabs" role="tablist" aria-label="仓位类型">
+            <button type="button" class="chip on" data-tab="lent" role="tab" aria-selected="true">在贷 <span id="posTabLentN">0</span></button>
+            <button type="button" class="chip" data-tab="offers" role="tab" aria-selected="false">挂单 <span id="posTabOfferN">0</span></button>
+          </div>
+        </div>
+        <div class="maturity-strip" id="maturityStrip" hidden></div>
+        <div class="pos-filter-bar" id="posFilterBar" hidden></div>
+        <div class="pos-wrap">
+          <table class="pos-table" id="posTable"></table>
+        </div>
+        <div class="pos-foot"><span id="posFootLabel">在贷合计</span><span id="posTotal">–</span></div>
+      </section>
+    </div>
+
+    <div class="mod-pane mod-single" data-mod="earnings">
+      <section class="panel earn-panel">
           <div class="panel-h">
             <h2>收益详情</h2>
+            <span class="panel-sub" id="earnWindowBadge"></span>
           </div>
           <div class="earn-cards" id="earnCards"></div>
-          <div class="sec" id="chartTitle" hidden>每日实领</div>
-          <div id="dayList" class="daylist" hidden></div>
+          <div class="earn-insights" id="earnInsights" hidden></div>
+
+          <div class="chart-head" id="chartHead" hidden>
+            <div class="sec" id="chartTitle">每日实领趋势</div>
+            <div class="chart-ctrls">
+              <div class="chips" id="chartRangeChips" role="group" aria-label="图表周期">
+                <button type="button" class="chip" data-range="7">7日</button>
+                <button type="button" class="chip on" data-range="14">14日</button>
+                <button type="button" class="chip" data-range="30">30日</button>
+                <button type="button" class="chip" data-range="all">全部</button>
+              </div>
+              <div class="chips" id="chartTypeChips" role="group" aria-label="图表模式">
+                <button type="button" class="chip on" data-type="line">折线</button>
+                <button type="button" class="chip" data-type="bar">柱状</button>
+                <button type="button" class="chip" data-type="cum">累计</button>
+              </div>
+            </div>
+          </div>
           <div id="chartWrap"><canvas id="chart"></canvas></div>
           <div class="hint" id="chartHint"></div>
+
           <div class="earn-daily-head">
             <div class="sec">每日收益</div>
             <span class="earn-scope" id="earnScope">近 7 日</span>
           </div>
+          <div class="earn-presets" id="earnPresets" role="group" aria-label="快捷筛选">
+            <button type="button" class="preset-btn on" data-preset="7">近 7 日</button>
+            <button type="button" class="preset-btn" data-preset="30">近 30 日</button>
+            <button type="button" class="preset-btn" data-preset="month">本月</button>
+            <button type="button" class="preset-btn" data-preset="all">全部</button>
+          </div>
           <div class="earn-filter" id="earnFilter" role="group" aria-label="日期筛选">
-            <span class="earn-filter-lab">日期筛选</span>
+            <span class="earn-filter-lab">自定义</span>
             <div class="earn-filter-row">
               <input type="date" id="earnFrom" class="earn-date" aria-label="开始日期">
               <span class="earn-filter-sep">至</span>
@@ -102,43 +204,23 @@
             <table class="earn-table" id="earnTable"></table>
           </div>
           <div class="earn-actions">
-            <button type="button" class="linkish" id="csvBtn" onclick="downloadEarnCsv()">下载 CSV</button>
+            <button type="button" class="linkish csv-btn" id="csvBtn" onclick="downloadEarnCsv()">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="7 10 12 15 17 10"/>
+                <line x1="12" x2="12" y1="15" y2="3"/>
+              </svg>
+              <span>下载 CSV</span>
+            </button>
           </div>
-          <div class="hint" id="feeNote"></div>
-        </section>
-      </div>
+        <div class="hint" id="feeNote"></div>
+      </section>
     </div>
   </div>
-
-  <div id="view-detail" class="view" hidden>
-    <details class="raw-toggle" id="lentFold">
-      <summary id="lentSummary">放贷中 · 加载中…</summary>
-      <div id="lentGroups"></div>
-    </details>
-    <details class="raw-toggle" id="lentTableFold">
-      <summary id="lentTableSummary">展开逐笔明细表</summary>
-      <div id="lentTable"></div>
-    </details>
-    <details class="raw-toggle" id="offerFold">
-      <summary id="offerSummary">挂单等待成交</summary>
-      <div id="offerTable"></div>
-    </details>
-    <details class="raw-toggle" id="runsFold">
-      <summary id="runsSummary">运行记录</summary>
-      <div id="runsFull"></div>
-    </details>
-  </div>
-
 </main>
 
 <footer>绿叶放贷 · <span id="updatedFoot">数据同步中…</span></footer>
 
-<nav class="nav" aria-label="主导航">
-  <button type="button" class="on" data-view="overview" onclick="setView('overview')"><span class="ico">◎</span>总览</button>
-  <button type="button" data-view="detail" onclick="setView('detail')"><span class="ico">☰</span>明细</button>
-</nav>
-
 <script src="js/app.js"></script>
-
 </body>
 </html>

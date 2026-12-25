@@ -1,18 +1,75 @@
-let chart, payload, runsExpanded = false;
-// 收益详情:折线图默认近 14 日,每日收益表默认近 7 日;日期筛选只作用于表格与 CSV。
-const CHART_DAYS = 14;
+let chart, payload;
 const TABLE_DAYS = 7;
-const earnFilter = { from: "", to: "" };
-const RUN_PREVIEW = 5;
+const earnFilter = { from: "", to: "", preset: "7" };
+let chartRange = "14";
+let chartType = "line"; // "line" | "bar" | "cum"
+let posTab = "lent"; // "lent" | "offers"
+let posMatFilter = null; // null | 3 | 7 | 30
+let posSort = { key: "rate", dir: "desc" }; // "rate" | "amount" | "days"
+const expandedPosGroups = new Set();
+let lastPosCtx = null;
+let mobileTab = "overview"; // "overview" | "positions" | "earnings"
+try {
+  const savedMTab = sessionStorage.getItem("leaf_mtab");
+  if (savedMTab === "overview" || savedMTab === "positions" || savedMTab === "earnings") mobileTab = savedMTab;
+} catch (_) {}
+let privacyMode = false;
+let themeMode = "dark";
+try {
+  privacyMode = localStorage.getItem("leaf_privacy") === "1";
+  const savedTheme = localStorage.getItem("leaf_theme");
+  if (savedTheme === "light" || savedTheme === "dark") themeMode = savedTheme;
+} catch (_) {}
+
 const POLL_MS = 15000;
 const STALE_MS = 4 * 60 * 1000;
 const TZ_SHANGHAI = "Asia/Shanghai";
 let lastRefreshAt = 0;
+let lastRenderedMs = 0;
+let lastStatusStale = null;
 let ageTimer = null;
+
 const fmt = (n, d = 2) => Number(n).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
 const ts = ms => ms ? new Date(ms).toLocaleString("zh-CN", { timeZone: TZ_SHANGHAI, hour12: false }) : "–";
 const esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const displayCcy = c => (c === "UST" ? "USDT" : c);
+
+const MASK = "••••";
+const maskAmt = (n, d = 2, prefix = "") => (privacyMode ? MASK : prefix + fmt(n, d));
+const maskSigned = (n, d = 2) => (privacyMode ? MASK : "+" + fmt(n, d));
+function fmtBalanceHtml(n) {
+  if (privacyMode) return MASK;
+  const s = fmt(n, 2);
+  const dot = s.lastIndexOf(".");
+  if (dot < 0) return esc(s);
+  return `${esc(s.slice(0, dot))}<span class="dec">${esc(s.slice(dot))}</span>`;
+}
+
+function applyTheme() {
+  if (themeMode === "light") document.documentElement.setAttribute("data-theme", "light");
+  else document.documentElement.removeAttribute("data-theme");
+  const meta = document.getElementById("themeMeta");
+  if (meta) meta.setAttribute("content", themeMode === "light" ? "#f3f6f9" : "#090b0d");
+}
+function toggleTheme() {
+  themeMode = themeMode === "dark" ? "light" : "dark";
+  try { localStorage.setItem("leaf_theme", themeMode); } catch (_) {}
+  applyTheme();
+  if (lastEarnCtx) renderChart(lastEarnCtx.d, lastEarnCtx.unit);
+}
+applyTheme();
+
+function syncPrivacyBtn() {
+  const btn = document.getElementById("privacyBtn");
+  if (btn) btn.setAttribute("aria-pressed", privacyMode ? "true" : "false");
+}
+function togglePrivacy() {
+  privacyMode = !privacyMode;
+  try { localStorage.setItem("leaf_privacy", privacyMode ? "1" : "0"); } catch (_) {}
+  syncPrivacyBtn();
+  if (payload) render(true);
+}
+syncPrivacyBtn();
 
 function agoLabel(ms) {
   if (!ms) return "–";
@@ -41,8 +98,6 @@ async function fetchOnePayload(url) {
   return data && typeof data === "object" ? data : null;
 }
 async function fetchPayload() {
-  // GitHub Pages CDN 对 data.json 固定 10 分钟缓存且忽略查询串。
-  // live/YYYYMMDDHHMM.json 按 UTC 分钟命名,10 分钟内不复用,首次请求是未命中。
   const now = Date.now();
   const urls = [0, -1, -2].map(off => `live/${liveSlotName(now, off)}.json?t=${now}`);
   urls.push(`data.json?t=${now}`);
@@ -57,7 +112,6 @@ async function fetchPayload() {
 }
 
 function enrichDaily(rows) {
-  // Prefer published net/gross/fee; else estimate 15% platform fee from 实领
   return (rows || []).map(r => {
     const net = Number(r.net != null ? r.net : r.amount) || 0;
     let gross = r.gross, fee = r.fee, est = !!r.fee_estimated;
@@ -67,7 +121,7 @@ function enrichDaily(rows) {
       est = true;
     }
     const out = { date: r.date, net, gross: Number(gross), fee: Number(fee), fee_estimated: est, amount: net };
-    if (r.parts) out.parts = r.parts; // 合并视图:各币种当日实领
+    if (r.parts) out.parts = r.parts;
     return out;
   });
 }
@@ -78,26 +132,65 @@ function windowMeta(daily) {
   const fee = rows.reduce((s, r) => s + r.fee, 0);
   return { rows, net, gross, fee, days: rows.length, estimated: rows.some(r => r.fee_estimated) };
 }
+
 let lastEarnSeries = [];
-let lastEarnCtx = null; // { d, unit } 供日期筛选变更后只重绘总览
+let lastEarnCtx = null;
+
 function earnFilterActive() { return !!(earnFilter.from || earnFilter.to); }
 function onEarnFilterChange() {
   const f = document.getElementById("earnFrom");
   const t = document.getElementById("earnTo");
   earnFilter.from = (f && f.value) || "";
   earnFilter.to = (t && t.value) || "";
+  earnFilter.preset = earnFilterActive() ? "custom" : "7";
+  syncPresetButtons();
   if (lastEarnCtx) renderOverview(lastEarnCtx.d, lastEarnCtx.unit);
 }
 function resetEarnFilter() {
   earnFilter.from = "";
   earnFilter.to = "";
+  earnFilter.preset = "7";
   const f = document.getElementById("earnFrom");
   const t = document.getElementById("earnTo");
   if (f) f.value = "";
   if (t) t.value = "";
+  syncPresetButtons();
   if (lastEarnCtx) renderOverview(lastEarnCtx.d, lastEarnCtx.unit);
 }
-function bindEarnFilter() {
+function applyEarnPreset(preset) {
+  earnFilter.preset = preset;
+  const f = document.getElementById("earnFrom");
+  const t = document.getElementById("earnTo");
+  const allRows = lastEarnCtx ? windowMeta((lastEarnCtx.d.earnings && lastEarnCtx.d.earnings.daily) || []).rows : [];
+  if (preset === "7") {
+    earnFilter.from = "";
+    earnFilter.to = "";
+  } else if (preset === "all") {
+    earnFilter.from = allRows.length ? allRows[0].date : "";
+    earnFilter.to = allRows.length ? allRows[allRows.length - 1].date : "";
+  } else if (preset === "30" && allRows.length) {
+    const last = allRows[allRows.length - 1].date;
+    const end = new Date(last + "T00:00:00Z");
+    const start = new Date(end);
+    start.setUTCDate(start.getUTCDate() - 29);
+    earnFilter.from = start.toISOString().slice(0, 10);
+    earnFilter.to = last;
+  } else if (preset === "month" && allRows.length) {
+    const last = allRows[allRows.length - 1].date;
+    earnFilter.from = last.slice(0, 7) + "-01";
+    earnFilter.to = last;
+  }
+  if (f) f.value = earnFilter.from;
+  if (t) t.value = earnFilter.to;
+  syncPresetButtons();
+  if (lastEarnCtx) renderOverview(lastEarnCtx.d, lastEarnCtx.unit);
+}
+function syncPresetButtons() {
+  document.querySelectorAll("#earnPresets .preset-btn").forEach(btn => {
+    btn.classList.toggle("on", btn.dataset.preset === earnFilter.preset);
+  });
+}
+function bindStaticControls() {
   for (const id of ["earnFrom", "earnTo"]) {
     const el = document.getElementById(id);
     if (el && !el.dataset.bound) {
@@ -106,8 +199,120 @@ function bindEarnFilter() {
       el.addEventListener("input", onEarnFilterChange);
     }
   }
+  const presets = document.getElementById("earnPresets");
+  if (presets && !presets.dataset.bound) {
+    presets.dataset.bound = "1";
+    presets.addEventListener("click", e => {
+      const btn = e.target.closest(".preset-btn");
+      if (btn && btn.dataset.preset) applyEarnPreset(btn.dataset.preset);
+    });
+  }
+  const rangeBox = document.getElementById("chartRangeChips");
+  if (rangeBox && !rangeBox.dataset.bound) {
+    rangeBox.dataset.bound = "1";
+    rangeBox.addEventListener("click", e => {
+      const btn = e.target.closest(".chip");
+      if (!btn || !btn.dataset.range || btn.dataset.range === chartRange) return;
+      chartRange = btn.dataset.range;
+      rangeBox.querySelectorAll(".chip").forEach(b => b.classList.toggle("on", b.dataset.range === chartRange));
+      if (lastEarnCtx) renderChart(lastEarnCtx.d, lastEarnCtx.unit);
+    });
+  }
+  const typeBox = document.getElementById("chartTypeChips");
+  if (typeBox && !typeBox.dataset.bound) {
+    typeBox.dataset.bound = "1";
+    typeBox.addEventListener("click", e => {
+      const btn = e.target.closest(".chip");
+      if (!btn || !btn.dataset.type || btn.dataset.type === chartType) return;
+      chartType = btn.dataset.type;
+      typeBox.querySelectorAll(".chip").forEach(b => b.classList.toggle("on", b.dataset.type === chartType));
+      if (lastEarnCtx) renderChart(lastEarnCtx.d, lastEarnCtx.unit);
+    });
+  }
+  const posTabs = document.getElementById("posTabs");
+  if (posTabs && !posTabs.dataset.bound) {
+    posTabs.dataset.bound = "1";
+    posTabs.addEventListener("click", e => {
+      const btn = e.target.closest(".chip");
+      if (!btn || !btn.dataset.tab || btn.dataset.tab === posTab) return;
+      posTab = btn.dataset.tab;
+      posTabs.querySelectorAll(".chip").forEach(b => {
+        const on = b.dataset.tab === posTab;
+        b.classList.toggle("on", on);
+        b.setAttribute("aria-selected", on ? "true" : "false");
+      });
+      if (lastPosCtx) renderPositionCard(lastPosCtx.d, lastPosCtx.unit);
+    });
+  }
+  const matStrip = document.getElementById("maturityStrip");
+  if (matStrip && !matStrip.dataset.bound) {
+    matStrip.dataset.bound = "1";
+    matStrip.addEventListener("click", e => {
+      const pill = e.target.closest(".mat-pill");
+      if (!pill || !pill.dataset.days) return;
+      const days = Number(pill.dataset.days);
+      posMatFilter = posMatFilter === days ? null : days;
+      if (lastPosCtx) renderPositionCard(lastPosCtx.d, lastPosCtx.unit);
+    });
+  }
+  const posFilterBar = document.getElementById("posFilterBar");
+  if (posFilterBar && !posFilterBar.dataset.bound) {
+    posFilterBar.dataset.bound = "1";
+    posFilterBar.addEventListener("click", e => {
+      if (e.target.closest(".pos-filter-clear")) {
+        posMatFilter = null;
+        if (lastPosCtx) renderPositionCard(lastPosCtx.d, lastPosCtx.unit);
+      }
+    });
+  }
+  const posTable = document.getElementById("posTable");
+  if (posTable && !posTable.dataset.bound) {
+    posTable.dataset.bound = "1";
+    posTable.addEventListener("click", e => {
+      const sortBtn = e.target.closest(".th-sort");
+      if (sortBtn && sortBtn.dataset.sort) {
+        const key = sortBtn.dataset.sort;
+        if (posSort.key === key) posSort.dir = posSort.dir === "desc" ? "asc" : "desc";
+        else posSort = { key, dir: key === "days" ? "asc" : "desc" };
+        if (lastPosCtx) renderPositionCard(lastPosCtx.d, lastPosCtx.unit);
+        return;
+      }
+      const row = e.target.closest("tr.pos-row");
+      if (row && row.dataset.key) {
+        const k = row.dataset.key;
+        if (expandedPosGroups.has(k)) expandedPosGroups.delete(k);
+        else expandedPosGroups.add(k);
+        if (lastPosCtx) renderPositionCard(lastPosCtx.d, lastPosCtx.unit);
+      }
+    });
+  }
+  const modNav = document.getElementById("modNav");
+  if (modNav && !modNav.dataset.bound) {
+    modNav.dataset.bound = "1";
+    modNav.addEventListener("click", e => {
+      const btn = e.target.closest(".mod-tab");
+      if (!btn || !btn.dataset.mod || btn.dataset.mod === mobileTab) return;
+      setMobileTab(btn.dataset.mod, true);
+    });
+  }
 }
-bindEarnFilter();
+function setMobileTab(mod, scrollTop) {
+  mobileTab = mod;
+  document.body.setAttribute("data-mtab", mod);
+  try { sessionStorage.setItem("leaf_mtab", mod); } catch (_) {}
+  document.querySelectorAll("#modNav .mod-tab").forEach(b => {
+    const on = b.dataset.mod === mod;
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-selected", on ? "true" : "false");
+  });
+  if (scrollTop && window.scrollY > 10) window.scrollTo({ top: 0, behavior: "instant" });
+  if (mod === "earnings" && lastEarnCtx) {
+    requestAnimationFrame(() => renderChart(lastEarnCtx.d, lastEarnCtx.unit));
+  }
+}
+bindStaticControls();
+setMobileTab(mobileTab, false);
+
 function downloadEarnCsv() {
   const rows = lastEarnSeries || [];
   if (!rows.length) { alert("暂无收益明细可下载"); return; }
@@ -126,56 +331,11 @@ function downloadEarnCsv() {
   URL.revokeObjectURL(a.href);
 }
 
-function daysLeft(ms) {
-  if (!ms) return null;
-  const d = (ms - Date.now()) / 86400000;
-  if (d < 0) return "已到期";
-  if (d < 1) return "不到 1 天";
-  return `约 ${Math.ceil(d)} 天`;
-}
-function fmtAmt(n) {
-  const x = Number(n) || 0;
-  if (x > 0 && x < 0.01) return fmt(x, 4);
-  return fmt(x, 2);
-}
 function idleCopy(available) {
-  if (available <= 0) return { count: "无余额", amt: "0.00", tip: null };
-  if (available < 0.01) return { count: "少量闲置", amt: fmt(available, 4), tip: "不足最小挂单" };
-  return { count: "可挂出", amt: fmt(available, 2), tip: null };
+  if (available <= 0) return { count: "无余额", amt: maskAmt(0, 2), tip: null };
+  if (available < 0.01) return { count: "少量闲置", amt: maskAmt(available, 4), tip: "不足最小挂单" };
+  return { count: "可挂出", amt: maskAmt(available, 2), tip: null };
 }
-
-function setView(name) {
-  for (const id of ["overview", "detail"])
-    document.getElementById("view-" + id).hidden = id !== name;
-  document.querySelectorAll(".nav button").forEach(btn => btn.classList.toggle("on", btn.dataset.view === name));
-  if (name === "overview" && chart) setTimeout(() => { try { chart.resize(); } catch (_) {} }, 0);
-  syncDesktopNav();
-}
-
-// PC 端(>=960px):把底部 Tab 导航移进顶栏,作为分段标签;手机端放回 body 末尾保持底部固定栏。
-const desktopNavMq = window.matchMedia("(min-width: 960px)");
-function syncDesktopNav() {
-  const nav = document.querySelector(".nav");
-  const topMain = document.querySelector(".top-main");
-  if (!nav || !topMain) return;
-  if (desktopNavMq.matches) {
-    if (nav.parentElement !== topMain) topMain.insertBefore(nav, topMain.querySelector(".tools"));
-  } else if (nav.parentElement !== document.body) {
-    document.body.appendChild(nav);
-  }
-}
-// 宽屏下明细页默认展开各折叠区,充分利用横向空间;手机端保持默认收起。
-function applyDesktopDetailDefaults() {
-  if (!desktopNavMq.matches) return;
-  for (const id of ["lentFold", "lentTableFold", "offerFold", "runsFold"]) {
-    const el = document.getElementById(id);
-    if (el) el.open = true;
-  }
-}
-if (desktopNavMq.addEventListener) desktopNavMq.addEventListener("change", syncDesktopNav);
-else if (desktopNavMq.addListener) desktopNavMq.addListener(syncDesktopNav);
-syncDesktopNav();
-applyDesktopDetailDefaults();
 
 async function refresh(fromButton) {
   const err = document.getElementById("error");
@@ -186,12 +346,14 @@ async function refresh(fromButton) {
     const txt = btn.querySelector(".txt");
     if (txt) txt.textContent = "读取中";
   }
+  let nextPayload;
   try {
-    payload = await fetchPayload();
+    nextPayload = await fetchPayload();
     lastRefreshAt = Date.now();
     err.textContent = "";
     err.classList.remove("show");
   } catch (e) {
+    document.body.classList.remove("loading");
     err.textContent = "更新失败：" + e.message;
     err.classList.add("show");
     if (btn && fromButton) {
@@ -201,31 +363,24 @@ async function refresh(fromButton) {
     }
     return;
   }
-  render();
+  const unchanged = !fromButton && payload && nextPayload.generated_ms === lastRenderedMs;
+  payload = nextPayload;
+  document.body.classList.remove("loading");
+  if (unchanged) {
+    updateFreshnessOnly();
+  } else {
+    render(true);
+  }
   if (btn && fromButton) {
     btn.classList.remove("busy");
     btn.classList.add("ok");
     const txt = btn.querySelector(".txt");
     if (txt) txt.textContent = "已更新";
-    // 看板约每 2 分钟由 Actions 发布;每次读取都带时间戳并禁用缓存
-    const line = document.getElementById("statusLine");
-    if (line) {
-      const tip = document.createElement("span");
-      tip.className = "sep";
-      tip.textContent = "·";
-      // soft note appended once visually via status rebuild on next render; keep button state briefly
-    }
     setTimeout(() => {
       btn.classList.remove("ok");
       if (txt) txt.textContent = "刷新";
-    }, 1600);
+    }, 1500);
   }
-}
-
-function table(headers, rows) {
-  if (!rows.length) return '<div class="empty">目前没有数据</div>';
-  return `<div class="table-wrap"><table><tr>${headers.map(h => `<th>${h}</th>`).join("")}</tr>` +
-    rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join("")}</tr>`).join("") + "</table></div>";
 }
 
 function yesterdayAmount(daily) {
@@ -249,27 +404,13 @@ function filterDaily(daily, range) {
   return daily.filter(x => x.date >= start.toISOString().slice(0, 10));
 }
 
-
-function groupLoans(items) {
-  const map = new Map();
-  for (const p of items || []) {
-    const rate = Number(p.rate_pct) || 0;
-    const key = [p.period, rate.toFixed(8), p.used ? 1 : 0, fmt(p.amount, 2), p._ccy || ""].join("|");
-    if (!map.has(key)) {
-      map.set(key, {
-        count: 0, amountEach: Number(p.amount) || 0, total: 0,
-        rate_pct: rate, apr_pct: Number(p.apr_pct) || rate * 365,
-        period: p.period, used: !!p.used,
-        opened_ms: p.opened_ms, expires_ms: p.expires_ms, _ccy: p._ccy || "",
-      });
-    }
-    const g = map.get(key);
-    g.count += 1;
-    g.total += Number(p.amount) || 0;
-    g.opened_ms = Math.min(g.opened_ms || p.opened_ms, p.opened_ms);
-    g.expires_ms = Math.max(g.expires_ms || p.expires_ms, p.expires_ms);
-  }
-  return [...map.values()].sort((a, b) => b.total - a.total);
+function historyLabel(daily, d30, d7) {
+  const n = (daily || []).length;
+  if (n <= 0) return "暂无利息记录";
+  if (n < 7) return `近 ${n} 日记录合计`;
+  if (n < 30) return `近 ${n} 日记录 · 近7日 ${maskSigned(d7, 2)}`;
+  if (Math.abs(Number(d30) - Number(d7)) < 1e-9) return "近30日与近7日相同";
+  return `含近7日 ${maskSigned(d7, 2)}`;
 }
 
 function renderFreshness() {
@@ -279,61 +420,38 @@ function renderFreshness() {
   if (foot) foot.textContent = stale ? `${updated} · 数据可能已过时` : updated;
   return { updated, stale };
 }
+function updateFreshnessOnly() {
+  if (!payload) return;
+  const { updated, stale } = renderFreshness();
+  if (stale !== lastStatusStale) {
+    renderStatus();
+    return;
+  }
+  const timeEl = document.getElementById("statusTime");
+  if (timeEl) timeEl.textContent = updated;
+  const staleEl = document.getElementById("statusStale");
+  if (staleEl && stale) {
+    staleEl.textContent = `数据可能已过时（已超过 ${Math.max(1, Math.round((Date.now() - payload.generated_ms) / 60000))} 分钟未更新）`;
+  }
+}
 function renderStatus() {
   const el = document.getElementById("statusLine");
   if (!el || !payload) return;
   const { updated, stale } = renderFreshness();
+  lastStatusStale = stale;
   const runs = payload.runs || [];
   const staleHtml = stale
-    ? `<span class="sep">·</span><span class="stale">数据可能已过时（已超过 ${Math.max(1, Math.round((Date.now() - payload.generated_ms) / 60000))} 分钟未更新）</span>`
+    ? `<span class="sep">·</span><span class="stale" id="statusStale">数据可能已过时（已超过 ${Math.max(1, Math.round((Date.now() - payload.generated_ms) / 60000))} 分钟未更新）</span>`
     : "";
   if (!runs.length) {
-    el.innerHTML = `<span>${esc(updated)}</span>${staleHtml}`;
+    el.innerHTML = `<span id="statusTime">${esc(updated)}</span>${staleHtml}`;
     return;
   }
   const latest = runs[0];
   const cls = latest.ok ? "ok" : "bad";
   const label = latest.ok ? "运行正常" : "最近失败";
   const dry = latest.dry_run ? " · 模拟运行" : "";
-  el.innerHTML = `<span class="${cls}">● ${label}${dry}</span><span class="sep">·</span><span>${esc(updated)}</span>${staleHtml}`;
-}
-
-function renderRuns(hostId, limit) {
-  const runs = payload.runs || [];
-  const host = document.getElementById(hostId);
-  const runsSum = document.getElementById("runsSummary");
-  if (runsSum && hostId === "runsFull") {
-    runsSum.textContent = runs.length ? `运行记录 · ${runs.length} 条` : "运行记录 · 暂无";
-  }
-  if (!runs.length) { host.innerHTML = '<div class="empty">暂无记录</div>'; return; }
-  const capped = limit != null;
-  const show = capped ? runs.slice(0, limit) : runs;
-  let html = show.map(r => `
-    <details class="run">
-      <summary>
-        <span>${r.ok ? "✅" : "❌"}</span>
-        <span class="runTime">${ts(r.ts_ms)}</span>
-        ${r.dry_run ? '<span class="tag amber">模拟运行</span>' : ""}
-      </summary>
-      <pre>${esc(r.log || "(无输出)")}</pre>
-    </details>`).join("");
-  if (runs.length > RUN_PREVIEW) {
-    html += capped
-      ? `<button type="button" class="more" onclick="runsExpanded=true;renderDetailRuns()">展开更多（共 ${runs.length} 次）</button>`
-      : `<button type="button" class="more" onclick="runsExpanded=false;renderDetailRuns()">收起，只看最近 ${RUN_PREVIEW} 次</button>`;
-  }
-  host.innerHTML = html;
-}
-function renderDetailRuns() { renderRuns("runsFull", runsExpanded ? null : RUN_PREVIEW); }
-
-function historyLabel(daily, d30, d7) {
-  const n = (daily || []).length;
-  if (n <= 0) return "暂无利息记录";
-  if (n < 7) return `近 ${n} 日记录合计`;
-  if (n < 30) return `近 ${n} 日记录 · 近7日 +${fmt(d7, 2)}`;
-  // only show 7d subline when it differs from 30d
-  if (Math.abs(Number(d30) - Number(d7)) < 1e-9) return "近30日与近7日相同";
-  return `含近7日 +${fmt(d7, 2)}`;
+  el.innerHTML = `<span class="status-badge ${cls}"><span class="status-dot" aria-hidden="true"></span>${label}${dry}</span><span class="sep">·</span><span id="statusTime">${esc(updated)}</span>${staleHtml}`;
 }
 
 function renderEarnFilter(rows, filtering, lo, hi) {
@@ -342,7 +460,7 @@ function renderEarnFilter(rows, filtering, lo, hi) {
   const reset = document.getElementById("earnReset");
   const scope = document.getElementById("earnScope");
   const hint = document.getElementById("earnFilterHint");
-  bindEarnFilter();
+  bindStaticControls();
   if (rows.length) {
     const minD = rows[0].date, maxD = rows[rows.length - 1].date;
     for (const el of [f, t]) {
@@ -352,7 +470,6 @@ function renderEarnFilter(rows, filtering, lo, hi) {
   } else {
     for (const el of [f, t]) if (el) el.disabled = true;
   }
-  // 不覆盖用户正在编辑的输入框
   if (f && document.activeElement !== f && f.value !== earnFilter.from) f.value = earnFilter.from;
   if (t && document.activeElement !== t && t.value !== earnFilter.to) t.value = earnFilter.to;
   if (reset) reset.hidden = !filtering;
@@ -360,9 +477,7 @@ function renderEarnFilter(rows, filtering, lo, hi) {
   const sum = lastEarnSeries.reduce((s, r) => s + r.net, 0);
   if (!filtering) {
     if (scope) scope.textContent = rows.length ? `近 ${Math.min(TABLE_DAYS, rows.length)} 日` : "";
-    if (hint) hint.textContent = rows.length > TABLE_DAYS
-      ? `默认显示近 ${TABLE_DAYS} 日，查看其他时间请使用上方日期筛选`
-      : "";
+    if (hint) hint.textContent = "";
     return;
   }
   if (scope) scope.textContent = `筛选结果 · ${n} 日`;
@@ -372,30 +487,110 @@ function renderEarnFilter(rows, filtering, lo, hi) {
   else rangeText = `截至 ${hi}`;
   if (hint) {
     hint.textContent = n
-      ? `筛选 ${rangeText} · 共 ${n} 日，实领合计 +${fmt(sum, 2)}`
+      ? `筛选 ${rangeText} · 共 ${n} 日，实领合计 ${maskSigned(sum, 2)}`
       : `筛选 ${rangeText} · 共 0 日`;
   }
 }
 
-function groupByRate(items) {
-  // 按日利率(保留 4 位小数)归并在贷仓位,利率从高到低
-  const map = new Map();
-  for (const p of items || []) {
-    const rate = Number(p.rate_pct) || 0;
-    const key = rate.toFixed(4);
-    if (!map.has(key)) map.set(key, { key, rate: Number(key), count: 0, amount: 0, periods: new Set(), ccys: new Set() });
-    const g = map.get(key);
-    g.count += 1;
-    g.amount += Number(p.amount) || 0;
-    if (p.period != null) g.periods.add(Number(p.period));
-    if (p._ccy) g.ccys.add(p._ccy);
-  }
-  return [...map.values()].sort((a, b) => b.rate - a.rate);
+function daysLeft(expiresMs) {
+  if (!expiresMs) return null;
+  return Math.max(0, (Number(expiresMs) - Date.now()) / 86400000);
+}
+function fmtDaysLeft(d) {
+  if (d == null || !isFinite(d)) return "–";
+  if (d < 0.5) return "< 1 天";
+  return `约 ${Math.max(1, Math.round(d))} 天`;
+}
+function fmtShortDate(ms) {
+  if (!ms) return "–";
+  const d = new Date(ms);
+  const parts = d.toLocaleDateString("zh-CN", { timeZone: TZ_SHANGHAI, month: "2-digit", day: "2-digit" }).split("/");
+  return parts.length === 2 ? `${parts[0]}-${parts[1]}` : d.toISOString().slice(5, 10);
 }
 
+function groupByRate(items) {
+  const map = new Map();
+  const now = Date.now();
+  for (const p of items || []) {
+    const rate = Number(p.rate_pct) || 0;
+    const ccy = p._ccy || "";
+    const key = `${rate.toFixed(4)}|${ccy}`;
+    if (!map.has(key)) {
+      map.set(key, {
+        key, rate: Number(rate.toFixed(4)), ccy, count: 0, amount: 0,
+        usedCount: 0, unusedCount: 0, periods: new Set(), ccys: new Set(),
+        items: [], daysSum: 0, daysW: 0, minDays: Infinity, maxDays: -Infinity,
+      });
+    }
+    const g = map.get(key);
+    const amt = Number(p.amount) || 0;
+    g.count += 1;
+    g.amount += amt;
+    if (p.used) g.usedCount += 1; else g.unusedCount += 1;
+    if (p.period != null) g.periods.add(Number(p.period));
+    if (ccy) g.ccys.add(ccy);
+    const dl = p.expires_ms ? Math.max(0, (Number(p.expires_ms) - now) / 86400000) : null;
+    if (dl != null) {
+      g.daysSum += dl * (amt || 1);
+      g.daysW += (amt || 1);
+      if (dl < g.minDays) g.minDays = dl;
+      if (dl > g.maxDays) g.maxDays = dl;
+    }
+    g.items.push({ ...p, _daysLeft: dl });
+  }
+  return [...map.values()].map(g => {
+    g.items.sort((a, b) => (a._daysLeft == null ? 9999 : a._daysLeft) - (b._daysLeft == null ? 9999 : b._daysLeft));
+    g.avgDays = g.daysW > 0 ? g.daysSum / g.daysW : null;
+    if (!isFinite(g.minDays)) g.minDays = null;
+    if (!isFinite(g.maxDays)) g.maxDays = null;
+    return g;
+  });
+}
+
+function computeMaturityBuckets(items, total) {
+  const now = Date.now();
+  const buckets = [
+    { lab: "3 日内到期", maxDays: 3, amt: 0, count: 0, soon: true },
+    { lab: "7 日内到期", maxDays: 7, amt: 0, count: 0, soon: false },
+    { lab: "30 日内到期", maxDays: 30, amt: 0, count: 0, soon: false },
+  ];
+  for (const p of items || []) {
+    if (!p.expires_ms) continue;
+    const days = (p.expires_ms - now) / 86400000;
+    const amt = Number(p.amount) || 0;
+    for (const b of buckets) {
+      if (days <= b.maxDays) {
+        b.amt += amt;
+        b.count += 1;
+      }
+    }
+  }
+  return buckets.map(b => ({ ...b, pct: total > 0 ? (b.amt / total) * 100 : 0 }));
+}
+
+function renderMaturityStrip(hostId, items, total) {
+  const el = document.getElementById(hostId);
+  if (!el) return;
+  if (!items || !items.length || total <= 0) {
+    el.hidden = true;
+    el.innerHTML = "";
+    return;
+  }
+  const buckets = computeMaturityBuckets(items, total);
+  el.hidden = false;
+  el.innerHTML = buckets.map(b => {
+    const isActive = posMatFilter === b.maxDays;
+    const cls = `mat-pill${b.soon && b.amt > 0 ? " soon" : ""}${isActive ? " active" : ""}`;
+    return `
+    <button type="button" class="${cls}" data-days="${b.maxDays}" aria-pressed="${isActive}" title="点击筛选 ${b.maxDays} 日内到期仓位">
+      <div class="mat-lab">${esc(b.lab)}</div>
+      <div class="mat-amt">${esc(maskAmt(b.amt, 0))}</div>
+      <div class="mat-sub">${b.count} 笔 · ${b.pct.toFixed(0)}%</div>
+    </button>`;
+  }).join("");
+}
 
 // ===== 合并视图:「全部 (USDT+USD)」 =====
-// USDT 与 USD 都按 1:1 美元计价,合并视图金额单位显示 USD。
 const ALL_KEY = "ALL";
 const ALL_UNIT = "USD";
 const CCY_ORDER = ["UST", "USD"];
@@ -462,7 +657,6 @@ function combineCurrencies(keys) {
   items.sort((a, b) => (num(b.rate_pct) - num(a.rate_pct)));
   const daily = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
   const weighted = lentTotal > 0 ? weightedSum / lentTotal : 0;
-  // 窗口天数:各币种里记录天数最多的那个(同一天多币种只算一天)
   const windowDays = Math.max(daily.length, ...parts.map(({ d }) => num((d.earnings || {}).window_days)));
   return {
     _all: true,
@@ -489,12 +683,16 @@ function combineCurrencies(keys) {
     },
   };
 }
-function diffText(weighted, frrDaily) {
-  if (frrDaily == null || weighted == null) return "–";
+
+function diffInfo(weighted, frrDaily) {
+  if (frrDaily == null || weighted == null) return { text: "–", cls: "", ratio: null };
   const diff = weighted - frrDaily;
   const sign = diff > 0.00005 ? "+" : diff < -0.00005 ? "-" : "";
-  return `${sign}${Math.abs(diff).toFixed(4)} 个百分点`;
+  const cls = diff > 0.00005 ? "diff-pos" : diff < -0.00005 ? "diff-neg" : "";
+  const ratio = frrDaily > 0 ? (weighted / frrDaily) * 100 : null;
+  return { text: `${sign}${Math.abs(diff).toFixed(4)} 个百分点`, cls, ratio };
 }
+
 function renderFrrCompare(d) {
   const card = document.getElementById("frrCard");
   const box = document.getElementById("frrCompare");
@@ -509,15 +707,16 @@ function renderFrrCompare(d) {
     const amt = p.frr && p.frr.amount_available != null ? Number(p.frr.amount_available) : null;
     const offers = p.offerList || [];
     const offerTotal = offers.reduce((s, o) => s + (Number(o.amount) || 0), 0);
+    const di = diffInfo(p.weighted, frrDaily);
     return `<div class="frr-cmp">
       <div class="frr-cmp-h">${ccyTag(p.key)}<span>${esc(name)} FRR</span></div>
       <div class="frr-cmp-rate">${frrDaily != null ? `${frrDaily.toFixed(4)}%<small>/日</small>` : "–"}</div>
       <div class="frr-cmp-apr">年化 <b>${frrDaily != null ? (frrDaily * 365).toFixed(2) + "%" : "–"}</b></div>
       <dl class="frr-cmp-rows">
         <div><dt>在贷加权</dt><dd>${p.weighted != null ? p.weighted.toFixed(4) + "%/日" : "–"}</dd></div>
-        <div><dt>相对 FRR</dt><dd>${diffText(p.weighted, frrDaily)}</dd></div>
-        <div><dt>在贷金额</dt><dd>${fmt(p.lent, 2)}</dd></div>
-        <div><dt>挂单 / 闲置</dt><dd>${fmt(offerTotal, 0)} / ${fmt(p.available, 0)}</dd></div>
+        <div><dt>相对 FRR</dt><dd class="${di.cls}">${esc(di.text)}</dd></div>
+        <div><dt>在贷金额</dt><dd>${esc(maskAmt(p.lent, 2))}</dd></div>
+        <div><dt>挂单 / 闲置</dt><dd>${esc(maskAmt(offerTotal, 0))} / ${esc(maskAmt(p.available, 0))}</dd></div>
         <div><dt>FRR 可借量</dt><dd>${amt != null && isFinite(amt) ? fmt(amt, 0) : "–"}</dd></div>
       </dl>
     </div>`;
@@ -531,70 +730,449 @@ function renderMarketCards(d, unit) {
   const lentTotal = Number(d.lent && d.lent.total) || 0;
   const weighted = lentTotal > 0 ? Number(d.lent.weighted_rate_pct) || 0 : null;
 
-  // USDT 牌价 FRR:来自发布端写入的 data.json currencies.<ccy>.frr;缺失时显示 –
-  const frr = d.frr && typeof d.frr === 'object' ? d.frr : null;
+  const frr = d.frr && typeof d.frr === "object" ? d.frr : null;
   const frrDaily = frr && Number(frr.daily_pct) > 0 ? Number(frr.daily_pct) : null;
   const set = (id, html) => { const el = document.getElementById(id); if (el) el.innerHTML = html; };
   renderFrrCompare(d);
+  const gaugeEl = document.getElementById("frrGauge");
+
   if (d._all) {
-    set('frrTitle', '牌价 FRR 对比');
-    set('frrNote', esc('新挂单从各自币种当时的牌价 FRR 起挂。' + d._parts.map(p => {
+    set("frrTitle", "牌价 FRR 对比");
+    if (gaugeEl) { gaugeEl.hidden = true; gaugeEl.innerHTML = ""; }
+    set("frrNote", esc("新挂单从各自币种当时的牌价 FRR 起挂。" + d._parts.map(p => {
       const n = (p.offerList || []).length;
-      return `${displayCcy(p.key)} 挂单 ${n} 笔、闲置 ${fmt(p.available, 2)}`;
-    }).join('；') + '。' + (d._parts.some(p => !(p.frr && Number(p.frr.daily_pct) > 0)) ? ' 部分币种 FRR 暂未取到。' : '')));
+      return `${displayCcy(p.key)} 挂单 ${n} 笔、闲置 ${maskAmt(p.available, 2)}`;
+    }).join("；") + "。" + (d._parts.some(p => !(p.frr && Number(p.frr.daily_pct) > 0)) ? " 部分币种 FRR 暂未取到。" : "")));
   } else {
-  set('frrTitle', `${esc(unit)} 牌价 FRR`);
-  set('frrRate', frrDaily != null ? `${frrDaily.toFixed(4)}%<small>/日</small>` : '–');
-  set('frrApr', frrDaily != null ? `${(frrDaily * 365).toFixed(2)}%` : '–');
-  set('frrWeighted', weighted != null ? `${weighted.toFixed(4)}%/日` : '–');
-  if (frrDaily != null && weighted != null) {
-    const diff = weighted - frrDaily;
-    const sign = diff > 0.00005 ? '+' : diff < -0.00005 ? '-' : '';
-    set('frrDiff', `${sign}${Math.abs(diff).toFixed(4)} 个百分点`);
-  } else {
-    set('frrDiff', '–');
-  }
-  const amtAvail = frr && frr.amount_available != null ? Number(frr.amount_available) : null;
-  set('frrAmount', amtAvail != null && isFinite(amtAvail) ? `${fmt(amtAvail, 0)} ${esc(unit)}` : '–');
+    set("frrTitle", `${esc(unit)} 牌价 FRR`);
+    set("frrRate", frrDaily != null ? `${frrDaily.toFixed(4)}%<small>/日</small>` : "–");
+    set("frrApr", frrDaily != null ? `${(frrDaily * 365).toFixed(2)}%` : "–");
+    set("frrWeighted", weighted != null ? `${weighted.toFixed(4)}%/日` : "–");
+    const di = diffInfo(weighted, frrDaily);
+    const diffEl = document.getElementById("frrDiff");
+    if (diffEl) {
+      diffEl.textContent = di.text;
+      diffEl.className = "v" + (di.cls ? " " + di.cls : "");
+    }
+    if (gaugeEl) {
+      if (frrDaily != null && weighted != null && di.ratio != null) {
+        const up = weighted >= frrDaily;
+        const fillW = Math.max(8, Math.min(98, 55 * (weighted / frrDaily)));
+        const relPct = ((weighted - frrDaily) / frrDaily) * 100;
+        gaugeEl.hidden = false;
+        gaugeEl.innerHTML = `
+          <div class="gauge-labels">
+            <span>你的加权 vs FRR 基准</span>
+            <b>${up ? "跑赢" : "低于"} FRR ${Math.abs(relPct).toFixed(1)}%</b>
+          </div>
+          <div class="gauge-track" title="竖线为 FRR 基准线">
+            <div class="gauge-fill ${up ? "up" : "down"}" style="width:${fillW.toFixed(1)}%"></div>
+            <div class="gauge-marker" style="left:55%"></div>
+          </div>`;
+      } else {
+        gaugeEl.hidden = true;
+        gaugeEl.innerHTML = "";
+      }
+    }
+    const amtAvail = frr && frr.amount_available != null ? Number(frr.amount_available) : null;
+    set("frrAmount", amtAvail != null && isFinite(amtAvail) ? `${fmt(amtAvail, 0)} ${esc(unit)}` : "–");
 
+    const offerTotal = offers.reduce((s, o) => s + (Number(o.amount) || 0), 0);
+    let note;
+    if (offers.length) {
+      const rates = offers.map(o => Number(o.rate_pct) || 0).filter(x => x > 0);
+      const lo = rates.length ? Math.min(...rates) : null;
+      const hi = rates.length ? Math.max(...rates) : null;
+      const rateText = lo == null ? "" : (lo.toFixed(4) === hi.toFixed(4)
+        ? `，利率 ${lo.toFixed(4)}%/日`
+        : `，利率 ${lo.toFixed(4)}%–${hi.toFixed(4)}%/日`);
+      note = `新挂单从当时的牌价 FRR 起挂。当前挂单 ${offers.length} 笔，合计 ${maskAmt(offerTotal, 2)} ${unit}${rateText}；闲置 ${maskAmt(available, 2)} ${unit}。`;
+    } else {
+      note = `新挂单从当时的牌价 FRR 起挂。当前没有挂单，闲置 ${maskAmt(available, 2)} ${unit}。`;
+    }
+    if (frrDaily == null) note += " FRR 暂未取到。";
+    set("frrNote", esc(note));
+  }
+
+  lastPosCtx = { d, unit };
+  renderPositionCard(d, unit);
+}
+
+function sortArrow(key) {
+  if (posSort.key !== key) return '<span class="sort-ico">↕</span>';
+  return `<span class="sort-ico">${posSort.dir === "desc" ? "▼" : "▲"}</span>`;
+}
+
+function renderPositionCard(d, unit) {
+  const set = (id, html) => { const el = document.getElementById(id); if (el) el.innerHTML = html; };
+  const items = (d.lent && d.lent.items) || [];
+  const offers = d.offers || [];
+  const lentTotal = Number(d.lent && d.lent.total) || 0;
   const offerTotal = offers.reduce((s, o) => s + (Number(o.amount) || 0), 0);
-  let note;
-  if (offers.length) {
-    const rates = offers.map(o => Number(o.rate_pct) || 0).filter(x => x > 0);
-    const lo = rates.length ? Math.min(...rates) : null;
-    const hi = rates.length ? Math.max(...rates) : null;
-    const rateText = lo == null ? '' : (lo.toFixed(4) === hi.toFixed(4)
-      ? `，利率 ${lo.toFixed(4)}%/日`
-      : `，利率 ${lo.toFixed(4)}%–${hi.toFixed(4)}%/日`);
-    note = `新挂单从当时的牌价 FRR 起挂。当前挂单 ${offers.length} 笔，合计 ${fmt(offerTotal, 2)} ${unit}${rateText}；闲置 ${fmt(available, 2)} ${unit}。`;
-  } else {
-    note = `新挂单从当时的牌价 FRR 起挂。当前没有挂单，闲置 ${fmt(available, 2)} ${unit}。`;
-  }
-  if (frrDaily == null) note += ' FRR 暂未取到。';
-  set('frrNote', esc(note));
+
+  set("posTabLentN", String(items.length));
+  set("posTabOfferN", String(offers.length));
+
+  const matEl = document.getElementById("maturityStrip");
+  const filterEl = document.getElementById("posFilterBar");
+
+  if (posTab === "offers") {
+    set("posTitle", "挂单仓位 · 等待成交");
+    set("posCount", d._all ? `${offers.length} 笔 · ${d._keys.map(displayCcy).join("+")}` : `${offers.length} 笔`);
+    if (matEl) { matEl.hidden = true; matEl.innerHTML = ""; }
+    if (filterEl) { filterEl.hidden = true; filterEl.innerHTML = ""; }
+    const sortedOffers = offers.slice().sort((a, b) => (Number(b.rate_pct) || 0) - (Number(a.rate_pct) || 0));
+    const head = '<thead><tr><th>日利率</th><th>年化 / 实际</th><th>金额</th><th>天期</th><th>状态</th></tr></thead>';
+    const body = sortedOffers.length ? sortedOffers.map(o => {
+      const rate = Number(o.rate_pct) || 0;
+      const grossApr = rate * 365;
+      const netApr = grossApr * 0.85;
+      const amt = Number(o.amount) || 0;
+      const period = o.period != null ? `${o.period} 天` : "–";
+      const tag = d._all && o._ccy ? ccyTag(o._ccy) : "";
+      const created = o.created_ms ? fmtShortDate(o.created_ms) : "挂单中";
+      return `<tr>
+        <td class="rate"><span class="pos-rate-cell"><span>${rate.toFixed(4)}%</span>${tag}</span></td>
+        <td><div>${grossApr.toFixed(2)}%</div><div class="pos-sub pos-net-apr">实 ${netApr.toFixed(2)}%</div></td>
+        <td>${esc(maskAmt(amt, 2))}</td>
+        <td>${esc(period)}</td>
+        <td><span class="pos-st unused">${esc(created)}</span></td>
+      </tr>`;
+    }).join("") : '<tr><td class="pos-empty" colspan="5">当前无挂单</td></tr>';
+    set("posTable", head + `<tbody>${body}</tbody>`);
+    set("posFootLabel", "挂单合计");
+    set("posTotal", `${maskAmt(offerTotal, 2)} ${esc(unit)}`);
+    return;
   }
 
-  // 在贷仓位 · 按利率
-  const groups = groupByRate(items);
+  set("posTitle", "在贷仓位 · 按利率");
   const sumAmt = items.reduce((s, p) => s + (Number(p.amount) || 0), 0);
   const base = sumAmt > 0 ? sumAmt : lentTotal;
-  set('posCount', d._all ? `${items.length} 笔 · ${d._keys.map(displayCcy).join("+")}` : `${items.length} 笔`);
-  const head = '<thead><tr><th>日利率</th><th>年化</th><th>笔数</th><th>金额</th><th>天期</th><th>占比</th><th class="barcell"></th></tr></thead>';
+  set("posCount", d._all ? `${items.length} 笔 · ${d._keys.map(displayCcy).join("+")}` : `${items.length} 笔`);
+  renderMaturityStrip("maturityStrip", items, base);
+
+  const now = Date.now();
+  const activeItems = posMatFilter != null
+    ? items.filter(p => p.expires_ms && (Number(p.expires_ms) - now) / 86400000 <= posMatFilter)
+    : items;
+  const activeTotal = activeItems.reduce((s, p) => s + (Number(p.amount) || 0), 0);
+
+  if (filterEl) {
+    if (posMatFilter != null) {
+      filterEl.hidden = false;
+      filterEl.innerHTML = `<span>已筛选：${posMatFilter} 日内到期（${activeItems.length} 笔 · ${esc(maskAmt(activeTotal, 2))} ${esc(unit)}）</span><button type="button" class="pos-filter-clear">清除筛选</button>`;
+    } else {
+      filterEl.hidden = true;
+      filterEl.innerHTML = "";
+    }
+  }
+
+  const groups = groupByRate(activeItems);
+  const dir = posSort.dir === "asc" ? 1 : -1;
+  groups.sort((a, b) => {
+    if (posSort.key === "amount") return (a.amount - b.amount) * dir || (b.rate - a.rate);
+    if (posSort.key === "days") {
+      const da = a.avgDays == null ? 9999 : a.avgDays;
+      const db = b.avgDays == null ? 9999 : b.avgDays;
+      return (da - db) * dir || (b.rate - a.rate);
+    }
+    return (a.rate - b.rate) * dir || (b.amount - a.amount);
+  });
+
+  const head = `<thead><tr>
+    <th><button type="button" class="th-sort${posSort.key === "rate" ? " on" : ""}" data-sort="rate">日利率${sortArrow("rate")}</button></th>
+    <th>年化 / 实际</th>
+    <th>笔数</th>
+    <th><button type="button" class="th-sort${posSort.key === "amount" ? " on" : ""}" data-sort="amount">金额${sortArrow("amount")}</button></th>
+    <th><button type="button" class="th-sort${posSort.key === "days" ? " on" : ""}" data-sort="days">剩余到期${sortArrow("days")}</button></th>
+    <th>占比</th>
+  </tr></thead>`;
+
+  const chevSvg = '<svg class="pos-chev" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>';
+
   const body = groups.length ? groups.map(g => {
     const share = base > 0 ? g.amount / base * 100 : 0;
-    const periods = [...g.periods].sort((a, b) => a - b).join('/') + ' 天';
-    return `<tr>
-      <td class="rate">${g.rate.toFixed(4)}%</td>
-      <td>${(g.rate * 365).toFixed(2)}%</td>
+    const grossApr = g.rate * 365;
+    const netApr = grossApr * 0.85;
+    const periods = [...g.periods].sort((a, b) => a - b).join("/") + " 天";
+    const tag = d._all && g.ccy ? ccyTag(g.ccy) : "";
+    const isOpen = expandedPosGroups.has(g.key);
+    const expDays = g.avgDays;
+    const expCls = g.minDays != null && g.minDays <= 3 ? " soon" : (expDays != null && expDays <= 7 ? " mid" : "");
+    const expLabel = fmtDaysLeft(expDays);
+    const rowUnit = g.ccy ? displayCcy(g.ccy) : unit;
+
+    let detailHtml = "";
+    if (isOpen) {
+      const avgLoan = g.count ? g.amount / g.count : 0;
+      const maxShow = 40;
+      const shown = g.items.slice(0, maxShow);
+      const more = g.items.length - shown.length;
+      const loanRows = shown.map(p => {
+        const stCls = p.used ? "used" : "unused";
+        const stTxt = p.used ? "生息中" : "已提供";
+        const pDays = p._daysLeft;
+        const pSoon = pDays != null && pDays <= 3 ? " soon" : "";
+        const expText = p.expires_ms ? `${fmtShortDate(p.expires_ms)} · ${fmtDaysLeft(pDays)}` : "–";
+        return `<div class="pos-loan-item">
+          <div class="pos-loan-l">
+            <span class="pos-loan-amt">${esc(maskAmt(p.amount, 2))} ${esc(rowUnit)}</span>
+            <span class="pos-st ${stCls}">${stTxt}</span>
+          </div>
+          <div class="pos-loan-r">
+            <span>${p.period != null ? `${p.period}天` : ""}</span>
+            <span class="${pSoon}">${esc(expText)}</span>
+          </div>
+        </div>`;
+      }).join("");
+      detailHtml = `<tr class="pos-detail-row"><td colspan="6">
+        <div class="pos-detail-box">
+          <div class="pos-detail-meta">
+            <span>每笔均额 <strong>${esc(maskAmt(avgLoan, 2))} ${esc(rowUnit)}</strong></span>
+            <span>生息中 <strong>${g.usedCount}</strong> 笔${g.unusedCount ? ` · 已提供 <strong>${g.unusedCount}</strong> 笔` : ""}</span>
+            <span>原天期 <strong>${esc(periods)}</strong></span>
+          </div>
+          <div class="pos-detail-list">${loanRows}</div>
+          ${more > 0 ? `<div class="pos-detail-more">仅展示最近到期的 ${maxShow} 笔，其余 ${more} 笔已折叠</div>` : ""}
+        </div>
+      </td></tr>`;
+    }
+
+    return `<tr class="pos-row${isOpen ? " open" : ""}" data-key="${esc(g.key)}" title="点击展开或收起交易细节">
+      <td class="rate"><span class="pos-rate-cell">${chevSvg}<span>${g.rate.toFixed(4)}%</span>${tag}</span></td>
+      <td><div>${grossApr.toFixed(2)}%</div><div class="pos-sub pos-net-apr">实 ${netApr.toFixed(2)}%</div></td>
       <td>${g.count}</td>
-      <td>${fmt(g.amount, 2)}${d._all ? `<div class="ccy-sub">${orderCcys([...g.ccys]).map(ccyTag).join("")}</div>` : ""}</td>
-      <td>${esc(periods)}</td>
-      <td>${share.toFixed(1)}%</td>
-      <td class="barcell"><div class="sharebar"><i style="width:${Math.max(0, Math.min(100, share)).toFixed(1)}%"></i></div></td>
-    </tr>`;
-  }).join('') : '<tr><td class="pos-empty" colspan="7">当前无在贷</td></tr>';
-  set('posTable', head + `<tbody>${body}</tbody>`);
-  set('posTotal', `${fmt(lentTotal || sumAmt, 2)} ${esc(unit)}`);
+      <td>${esc(maskAmt(g.amount, 2))}</td>
+      <td><div class="pos-exp${expCls}">${esc(expLabel)}</div><div class="pos-sub">${esc(periods)}</div></td>
+      <td class="pos-share-cell"><div class="pos-share-val">${share.toFixed(1)}%</div><div class="sharebar"><i style="width:${Math.max(0, Math.min(100, share)).toFixed(1)}%"></i></div></td>
+    </tr>${detailHtml}`;
+  }).join("") : `<tr><td class="pos-empty" colspan="6">${posMatFilter != null ? `近 ${posMatFilter} 日内暂无到期仓位` : "当前无在贷"}</td></tr>`;
+
+  set("posTable", head + `<tbody>${body}</tbody>`);
+  set("posFootLabel", posMatFilter != null ? `筛选合计（${activeItems.length} 笔）` : "在贷合计");
+  set("posTotal", `${maskAmt(posMatFilter != null ? activeTotal : (lentTotal || sumAmt), 2)} ${esc(unit)}`);
+}
+
+function movingAvg(arr, win) {
+  return arr.map((_, i) => {
+    const start = Math.max(0, i - win + 1);
+    let s = 0;
+    for (let j = start; j <= i; j++) s += arr[j];
+    return s / (i - start + 1);
+  });
+}
+
+function renderChart(d, unit) {
+  const daily = (d.earnings && d.earnings.daily) || [];
+  const meta = windowMeta(filterDaily(daily, chartRange));
+  const sum = meta.net;
+  const wrap = document.getElementById("chartWrap");
+  const head = document.getElementById("chartHead");
+  const titleEl = document.getElementById("chartTitle");
+  if (!meta.rows.length) {
+    wrap.classList.remove("show");
+    if (head) head.hidden = true;
+    if (chart) { chart.destroy(); chart = null; }
+    document.getElementById("chartHint").textContent = "暂无每日利息历史";
+    return;
+  }
+  if (head) head.hidden = false;
+  if (titleEl) {
+    titleEl.textContent = chartType === "cum" ? "累计实领成长" : "每日实领趋势";
+  }
+  wrap.classList.add("show");
+
+  const cs = getComputedStyle(document.documentElement);
+  const gridColor = cs.getPropertyValue("--chart-grid").trim() || "rgba(255,255,255,0.06)";
+  const tickColor = cs.getPropertyValue("--chart-tick").trim() || "#8492a0";
+  const tooltipBg = cs.getPropertyValue("--tooltip-bg").trim() || "#171d23";
+  const isLight = themeMode === "light";
+
+  const canvas = document.getElementById("chart");
+  const ctx2d = canvas.getContext("2d");
+  const labels = meta.rows.map(x => x.date.slice(5));
+  const nets = meta.rows.map(x => x.net);
+  const n = meta.rows.length;
+  const splitKeys = d._all ? earnSplitKeys(meta.rows) : [];
+  const isStackedBar = chartType === "bar" && d._all && splitKeys.length >= 2;
+
+  let datasets;
+  let actualType = chartType === "bar" ? "bar" : "line";
+
+  if (chartType === "cum") {
+    let acc = 0;
+    const cumVals = nets.map(v => (acc += v));
+    const grad = ctx2d.createLinearGradient(0, 0, 0, wrap.clientHeight || 260);
+    grad.addColorStop(0, isLight ? "rgba(5, 150, 105, 0.24)" : "rgba(16, 185, 129, 0.30)");
+    grad.addColorStop(1, "rgba(16, 185, 129, 0.0)");
+    datasets = [{
+      label: "累计实领",
+      data: cumVals,
+      borderColor: isLight ? "#059669" : "#34d399",
+      backgroundColor: grad,
+      fill: true,
+      tension: 0.25,
+      borderWidth: 2.4,
+      pointRadius: n <= 14 ? 3 : 1.8,
+      pointHoverRadius: 5.5,
+      pointBackgroundColor: isLight ? "#059669" : "#34d399",
+      pointBorderColor: isLight ? "#ffffff" : "#090b0d",
+      pointBorderWidth: 2,
+    }];
+  } else if (isStackedBar) {
+    const palette = {
+      UST: { bg: isLight ? "rgba(5, 150, 105, 0.85)" : "rgba(16, 185, 129, 0.85)", hover: "#34d399" },
+      USD: { bg: isLight ? "rgba(2, 132, 199, 0.82)" : "rgba(56, 189, 248, 0.82)", hover: "#38bdf8" },
+    };
+    datasets = splitKeys.map((k, idx) => {
+      const c = palette[k] || { bg: idx % 2 ? "rgba(245, 158, 11, 0.8)" : "rgba(16, 185, 129, 0.8)", hover: "#10b981" };
+      return {
+        label: displayCcy(k),
+        data: meta.rows.map(r => (r.parts && Number(r.parts[k])) || 0),
+        backgroundColor: c.bg,
+        hoverBackgroundColor: c.hover,
+        borderRadius: 4,
+        maxBarThickness: 28,
+        stack: "earn",
+      };
+    });
+  } else if (chartType === "bar") {
+    const grad = ctx2d.createLinearGradient(0, 0, 0, wrap.clientHeight || 260);
+    grad.addColorStop(0, isLight ? "rgba(5, 150, 105, 0.9)" : "rgba(52, 211, 153, 0.9)");
+    grad.addColorStop(1, isLight ? "rgba(16, 185, 129, 0.4)" : "rgba(16, 185, 129, 0.3)");
+    datasets = [{
+      label: "每日实领",
+      data: nets,
+      backgroundColor: grad,
+      hoverBackgroundColor: "#34d399",
+      borderRadius: 5,
+      maxBarThickness: 28,
+    }];
+  } else {
+    const grad = ctx2d.createLinearGradient(0, 0, 0, wrap.clientHeight || 260);
+    grad.addColorStop(0, isLight ? "rgba(5, 150, 105, 0.22)" : "rgba(16, 185, 129, 0.28)");
+    grad.addColorStop(0.75, "rgba(16, 185, 129, 0.04)");
+    grad.addColorStop(1, "rgba(16, 185, 129, 0.00)");
+    const pointR = n <= 4 ? 4.5 : (n <= 16 ? 3.5 : 2.2);
+    datasets = [{
+      label: "每日实领",
+      data: nets,
+      borderColor: isLight ? "#059669" : "#34d399",
+      backgroundColor: grad,
+      fill: true,
+      tension: n < 3 ? 0 : 0.3,
+      borderWidth: 2.3,
+      pointRadius: pointR,
+      pointHoverRadius: pointR + 2.5,
+      pointBackgroundColor: isLight ? "#059669" : "#34d399",
+      pointBorderColor: isLight ? "#ffffff" : "#090b0d",
+      pointBorderWidth: 2,
+      pointHitRadius: 16,
+    }];
+    if (n >= 5) {
+      datasets.push({
+        label: "7日均线",
+        data: movingAvg(nets, 7),
+        borderColor: isLight ? "rgba(2, 132, 199, 0.8)" : "rgba(56, 189, 248, 0.78)",
+        backgroundColor: "transparent",
+        fill: false,
+        tension: 0.35,
+        borderWidth: 1.6,
+        borderDash: [4, 4],
+        pointRadius: 0,
+        pointHoverRadius: 3.5,
+      });
+    }
+  }
+
+  if (chart) chart.destroy();
+  chart = new Chart(canvas, {
+    type: actualType,
+    data: { labels, datasets },
+    options: {
+      maintainAspectRatio: false,
+      animation: { duration: 260 },
+      interaction: { mode: "index", intersect: false },
+      layout: { padding: { top: 8, right: 8 } },
+      plugins: {
+        legend: {
+          display: isStackedBar || (chartType === "line" && n >= 5),
+          position: "top",
+          align: "end",
+          labels: { color: tickColor, boxWidth: 10, boxHeight: 10, usePointStyle: true, pointStyle: "circle", font: { size: 11, weight: "600" } },
+        },
+        tooltip: {
+          backgroundColor: tooltipBg,
+          titleColor: "#f3f6f9",
+          bodyColor: "#34d399",
+          footerColor: "#94a3b8",
+          borderColor: "rgba(255, 255, 255, 0.14)",
+          borderWidth: 1,
+          displayColors: isStackedBar || (chartType === "line" && n >= 5),
+          padding: 10,
+          cornerRadius: 10,
+          titleFont: { size: 12, weight: "700" },
+          bodyFont: { size: 12.5, weight: "700" },
+          footerFont: { size: 11, weight: "500" },
+          callbacks: {
+            title: items => {
+              const i = items[0] && items[0].dataIndex;
+              return (meta.rows[i] && meta.rows[i].date) || "";
+            },
+            label: ctx => {
+              if (privacyMode) return `${ctx.dataset.label} ${MASK}`;
+              return `${ctx.dataset.label} +${fmt(ctx.parsed.y, 4)} ${unit}`;
+            },
+            afterBody: items => {
+              if (chartType === "cum" || isStackedBar) return [];
+              const i = items[0] && items[0].dataIndex;
+              const row = meta.rows[i];
+              if (!row || !d._all || !row.parts || splitKeys.length < 2) return [];
+              return splitKeys.map(k => `  ${displayCcy(k)}: ${privacyMode ? MASK : "+" + fmt(row.parts[k] || 0, 4)}`);
+            },
+            footer: items => {
+              if (chartType === "cum" || privacyMode) return "";
+              const i = items[0] && items[0].dataIndex;
+              const row = meta.rows[i];
+              if (!row) return "";
+              return `账面 +${fmt(row.gross, 4)} · 服务费 ${fmt(row.fee, 4)}${row.fee_estimated ? " (估)" : ""}`;
+            },
+          },
+        },
+      },
+      scales: {
+        x: {
+          stacked: isStackedBar,
+          offset: true,
+          ticks: { color: tickColor, maxRotation: 0, minRotation: 0, autoSkip: true, maxTicksLimit: n <= 7 ? n : 7, font: { size: 11, weight: "600" } },
+          grid: { display: false },
+          border: { color: gridColor },
+        },
+        y: {
+          stacked: isStackedBar,
+          beginAtZero: true,
+          grace: "8%",
+          ticks: {
+            color: tickColor,
+            font: { size: 11, weight: "600" },
+            maxTicksLimit: 5,
+            callback: v => {
+              if (privacyMode) return "••";
+              if (typeof v !== "number" || !Number.isFinite(v)) return "";
+              if (Math.abs(v) < 1e-9) return "0";
+              return "+" + fmt(v, v < 0.1 ? 3 : 2);
+            },
+          },
+          grid: { color: gridColor },
+          border: { display: false },
+        },
+      },
+    },
+  });
+  const rangeLabel = chartRange === "all" ? "全部记录" : `近 ${chartRange} 日`;
+  const avg = n ? sum / n : 0;
+  document.getElementById("chartHint").textContent =
+    `${rangeLabel} · 实领合计 ${maskSigned(sum, 2)} ${unit} · 日均 ${maskSigned(avg, 2)} · ${n} 个入账日`;
 }
 
 function renderOverview(d, unit) {
@@ -610,17 +1188,25 @@ function renderOverview(d, unit) {
   const tomorrow = items.reduce((s, p) => s + (Number(p.amount) || 0) * (Number(p.rate_pct) || 0) / 100, 0);
   const yAmt = yesterdayAmount(d.earnings.daily);
 
+  let deltaBadge = "";
+  if (yAmt != null && yAmt > 0 && today > 0 && !privacyMode) {
+    const chg = ((today - yAmt) / yAmt) * 100;
+    if (Math.abs(chg) >= 0.1) {
+      deltaBadge = `<span class="delta-pill ${chg >= 0 ? "up" : "down"}">${chg >= 0 ? "▲" : "▼"} ${Math.abs(chg).toFixed(1)}%</span>`;
+    }
+  }
+
   document.getElementById("heroCcy").textContent = d._all ? d._keys.map(displayCcy).join(" + ") : unit;
   document.getElementById("heroTotal").innerHTML =
-    `${fmt(balance, 2)}<span class="balance-unit" id="heroUnit">${esc(unit)}</span>`;
+    `${fmtBalanceHtml(balance)}<span class="balance-unit" id="heroUnit">${esc(unit)}</span>`;
   document.getElementById("heroSub").innerHTML =
-    `今日实领 <strong>+${fmt(today, 2)} ${esc(unit)}</strong>` +
-    (yAmt != null ? ` · 昨日 +${fmt(yAmt, 2)}` : "");
+    `今日实领 <strong>${esc(maskSigned(today, 2))} ${esc(unit)}</strong>` +
+    (yAmt != null ? ` <span>· 昨日 ${esc(maskSigned(yAmt, 2))}</span>${deltaBadge}` : "");
   const splitEl = document.getElementById("heroSplit");
   if (splitEl) {
     splitEl.hidden = !d._all;
     splitEl.innerHTML = d._all ? d._parts.map(p =>
-      `<span><i>${esc(displayCcy(p.key))}</i> ${fmt(p.balance, 2)}</span>`).join('<b>·</b>') : "";
+      `<span><i>${esc(displayCcy(p.key))}</i> ${esc(maskAmt(p.balance, 2))}</span>`).join("<b>·</b>") : "";
   }
   document.getElementById("heroShare").textContent =
     lentTotal > 0 ? `已放贷 ${fmt(pct(lentTotal), 0)}%` : "暂无放贷";
@@ -630,26 +1216,37 @@ function renderOverview(d, unit) {
   const usedTotal = usedItems.reduce((s, p) => s + (Number(p.amount) || 0), 0);
   const unusedTotal = unusedItems.reduce((s, p) => s + (Number(p.amount) || 0), 0);
   const idle = idleCopy(available);
-  const lentCount = unusedTotal > 0
-    ? `生息中 ${fmt(usedTotal, 2)} · 已提供 ${fmt(unusedTotal, 2)}`
-    : `${items.length} 笔`;
+  const lentLines = unusedTotal > 0
+    ? [`生息中 ${maskAmt(usedTotal, 2)}`, `已提供 ${maskAmt(unusedTotal, 2)}`]
+    : [`${items.length} 笔`];
   const rows = [
-    { name: "放贷中", count: lentCount, amtText: fmt(lentTotal, 2), p: pct(lentTotal), color: "var(--mint)", tip: null },
-    { name: "挂单中", count: `${offers.length} 笔`, amtText: fmt(offerTotal, 2), p: pct(offerTotal), color: "var(--sky)", tip: null },
-    { name: "闲置", count: idle.count, amtText: idle.amt, p: pct(available), color: "var(--sand)", tip: idle.tip },
+    { name: "放贷中", lines: lentLines, amtText: maskAmt(lentTotal, 2), p: pct(lentTotal), color: "var(--mint-bright)" },
+    { name: "挂单中", lines: [`${offers.length} 笔`], amtText: maskAmt(offerTotal, 2), p: pct(offerTotal), color: "var(--sky)" },
+    { name: "闲置", lines: [idle.tip || idle.count], amtText: idle.amt, p: pct(available), color: "var(--sand)" },
   ];
-  // One horizontal row of three cells; keep 笔数 / 不足最小挂单 under the amount
   document.getElementById("alloc").innerHTML = rows.map(r => `
     <div class="alloc-row">
-      <div class="name">${esc(r.name)}</div>
+      <div class="name"><span class="alloc-dot" style="background:${r.color}"></span>${esc(r.name)}</div>
       <div class="amt" style="color:${r.color}">${esc(r.amtText)}</div>
-      <div class="meta"><span>${esc(r.tip || r.count)}</span><span>${fmt(r.p, 1)}%</span></div>
+      <div class="meta">${r.lines.map(line => `<span class="meta-line">${esc(line)}</span>`).join("")}<span class="meta-pct">${fmt(r.p, 1)}%</span></div>
     </div>`).join("");
   document.getElementById("allocBar").innerHTML =
-    `<i class="lent" style="width:${pct(usedTotal).toFixed(2)}%"></i>` +
-    `<i class="provided" style="width:${pct(unusedTotal).toFixed(2)}%"></i>` +
-    `<i class="offer" style="width:${pct(offerTotal).toFixed(2)}%"></i>` +
-    `<i class="idle" style="width:${pct(available).toFixed(2)}%"></i>`;
+    `<i class="lent" title="生息中 ${fmt(pct(usedTotal), 1)}%" style="width:${pct(usedTotal).toFixed(2)}%"></i>` +
+    `<i class="provided" title="已提供 ${fmt(pct(unusedTotal), 1)}%" style="width:${pct(unusedTotal).toFixed(2)}%"></i>` +
+    `<i class="offer" title="挂单中 ${fmt(pct(offerTotal), 1)}%" style="width:${pct(offerTotal).toFixed(2)}%"></i>` +
+    `<i class="idle" title="闲置 ${fmt(pct(available), 1)}%" style="width:${pct(available).toFixed(2)}%"></i>`;
+  const legendEl = document.getElementById("allocLegend");
+  if (legendEl) {
+    if (unusedTotal > 0) {
+      legendEl.hidden = false;
+      legendEl.innerHTML =
+        `<span><i style="background:var(--mint)"></i>生息中 ${fmt(pct(usedTotal), 1)}%</span>` +
+        `<span><i style="background:#14b8a6;opacity:.72"></i>已提供 ${fmt(pct(unusedTotal), 1)}%</span>`;
+    } else {
+      legendEl.hidden = true;
+      legendEl.innerHTML = "";
+    }
+  }
 
   const histSub = historyLabel(d.earnings.daily, d.earnings.d30, d.earnings.d7);
   const ledger = windowMeta(d.earnings.daily || []);
@@ -669,11 +1266,12 @@ function renderOverview(d, unit) {
     <div class="kpi split">
       <div class="col">
         <div class="lab">预计明日收益</div>
-        <div class="num pos">+${fmt(tomorrow, 2)}</div>
+        <div class="num soft">${esc(maskSigned(tomorrow, 2))}</div>
+        <div class="hint">账面毛息</div>
       </div>
       <div class="col">
         <div class="lab">实际收益</div>
-        <div class="num pos">+${fmt(tomorrowNet, 2)}</div>
+        <div class="num pos">${esc(maskSigned(tomorrowNet, 2))}</div>
         <div class="hint">扣15%后</div>
       </div>
     </div>`);
@@ -690,7 +1288,8 @@ function renderOverview(d, unit) {
     <div class="kpi split">
       <div class="col">
         <div class="lab">在贷年化</div>
-        <div class="num pos">${fmt(grossApr, 1)}%</div>
+        <div class="num soft">${fmt(grossApr, 1)}%</div>
+        <div class="hint">加权毛利率</div>
       </div>
       <div class="col">
         <div class="lab">实际年化</div>
@@ -709,53 +1308,54 @@ function renderOverview(d, unit) {
   kpiHtml.push(`
     <div class="kpi">
       <div class="lab">窗口实领</div>
-      <div class="num pos">+${fmt(d.earnings.window_total != null ? d.earnings.window_total : d.earnings.d30, 2)}</div>
+      <div class="num pos">${esc(maskSigned(d.earnings.window_total != null ? d.earnings.window_total : d.earnings.d30, 2))}</div>
       <div class="sub">${esc(histSub)}</div>
     </div>`);
   kpiHtml.push(`
     <div class="kpi split">
       <div class="col">
         <div class="lab">总收益</div>
-        <div class="num pos">${ledger.rows.length ? "+" + fmt(ledger.net, 2) : "–"}</div>
+        <div class="num pos">${ledger.rows.length ? esc(maskSigned(ledger.net, 2)) : "–"}</div>
       </div>
       <div class="col">
         <div class="lab">账面</div>
-        <div class="num pos">${ledger.rows.length ? "+" + fmt(ledger.gross, 2) : "–"}</div>
+        <div class="num soft">${ledger.rows.length ? esc(maskSigned(ledger.gross, 2)) : "–"}</div>
       </div>
       <div class="range">${esc(ledgerHint)}</div>
     </div>`);
   document.getElementById("kpis").innerHTML = kpiHtml.join("");
   renderMarketCards(d, unit);
 
-  // Interest history + 收益详情
   lastEarnCtx = { d, unit };
   const daily = d.earnings.daily || [];
   const allMeta = windowMeta(daily);
-  // 折线图固定展示近 14 日
-  const chartMeta = windowMeta(filterDaily(daily, String(CHART_DAYS)));
-  // 每日收益表:默认近 7 日;选了日期筛选则展示区间内全部记录
   const filtering = earnFilterActive();
   let lo = earnFilter.from, hi = earnFilter.to;
   if (lo && hi && lo > hi) { const tmp = lo; lo = hi; hi = tmp; }
   const tableRows = filtering
     ? allMeta.rows.filter(r => (!lo || r.date >= lo) && (!hi || r.date <= hi))
     : windowMeta(filterDaily(daily, String(TABLE_DAYS))).rows;
-  lastEarnSeries = tableRows.slice().reverse(); // newest first for table/csv
+  lastEarnSeries = tableRows.slice().reverse();
   renderEarnFilter(allMeta.rows, filtering, lo, hi);
+
   const e = d.earnings || {};
   const netTotal = e.net_total != null ? Number(e.net_total) : allMeta.net;
-  const grossTotal = e.gross_total != null ? Number(e.gross_total) : (allMeta.days ? allMeta.gross : (netTotal / 0.85));
-  const feeTotal = e.fee_total != null ? Number(e.fee_total) : (grossTotal - netTotal);
   const winDays = e.window_days != null ? Number(e.window_days) : allMeta.days;
   const winApr = e.window_apr_pct != null ? Number(e.window_apr_pct)
     : (lentTotal && winDays ? (netTotal / winDays) * 365 / lentTotal * 100 : 0);
   const feeEst = (e.fee_mode || "").startsWith("estimated") || allMeta.estimated || e.gross_total == null;
+  const badgeEl = document.getElementById("earnWindowBadge");
+  if (badgeEl) {
+    badgeEl.textContent = allMeta.rows.length
+      ? `${allMeta.rows[0].date} 至 ${allMeta.rows[allMeta.rows.length - 1].date}`
+      : "";
+  }
   document.getElementById("earnCards").innerHTML = [
-    { lab: "实领收益", val: "+" + fmt(allMeta.net, 4), pos: true, tiny: winDays ? `近 ${winDays} 日记录` : "暂无记录" },
-    { lab: "账面收益", val: "+" + fmt(allMeta.gross, 4), pos: true, tiny: feeEst ? "由实领反推毛利息" : "账本毛利息" },
-    { lab: "服务费", val: fmt(allMeta.fee, 4), tiny: feeEst ? "估算 · 按 15% 平台费" : "账本费用" },
-    { lab: "窗口年化", val: winDays && lentTotal ? fmt(winApr, 2) + "%" : "–",
-      tiny: winDays && lentTotal ? `按近期实领与当前本金 · ${winDays} 日，非在贷年化` : "本金或天数不足" },
+    { lab: "实领收益", val: maskSigned(allMeta.net, 4), pos: true, tiny: winDays ? `近 ${winDays} 日记录` : "暂无记录" },
+    { lab: "账面收益", val: maskSigned(allMeta.gross, 4), pos: true, tiny: feeEst ? "由实领反推毛利息" : "账本毛利息" },
+    { lab: "服务费", val: maskAmt(allMeta.fee, 4), pos: false, tiny: feeEst ? "估算 · 15% 平台费" : "账本费用" },
+    { lab: "窗口年化", val: winDays && lentTotal ? fmt(winApr, 2) + "%" : "–", pos: false,
+      tiny: winDays && lentTotal ? `近 ${winDays} 日实领 / 当前在贷` : "本金或天数不足" },
   ].map(c => `
     <div class="earn-card">
       <div class="lab">${esc(c.lab)}</div>
@@ -763,239 +1363,115 @@ function renderOverview(d, unit) {
       <div class="tiny">${esc(c.tiny)}</div>
     </div>`).join("");
 
-  const table = document.getElementById("earnTable");
-  table.classList.toggle("earn-split", !!d._all);
+  const insEl = document.getElementById("earnInsights");
+  if (insEl) {
+    if (allMeta.rows.length || tomorrowNet > 0) {
+      const avgAll = allMeta.rows.length ? allMeta.net / allMeta.rows.length : 0;
+      const d7Rows = windowMeta(filterDaily(daily, "7")).rows;
+      const avg7 = d7Rows.length ? d7Rows.reduce((s, r) => s + r.net, 0) / d7Rows.length : 0;
+      let best = null;
+      for (const r of allMeta.rows) if (!best || r.net > best.net) best = r;
+      const estMonth = tomorrowNet * 30;
+      const estYear = tomorrowNet * 365;
+      insEl.hidden = false;
+      insEl.innerHTML = `
+        <div class="ins-item">
+          <div class="ins-k">日均实领</div>
+          <div class="ins-v pos">${allMeta.rows.length ? esc(maskSigned(avgAll, 2)) : "–"}</div>
+          <div class="ins-s">${d7Rows.length ? `近7日均 ${esc(maskSigned(avg7, 2))}` : "暂无"}</div>
+        </div>
+        <div class="ins-item">
+          <div class="ins-k">单日最高</div>
+          <div class="ins-v">${best ? esc(maskSigned(best.net, 2)) : "–"}</div>
+          <div class="ins-s">${best ? esc(best.date.slice(5)) : "暂无"}</div>
+        </div>
+        <div class="ins-item">
+          <div class="ins-k">预估月实领</div>
+          <div class="ins-v pos">${tomorrowNet > 0 ? esc(maskSigned(estMonth, 2)) : "–"}</div>
+          <div class="ins-s">按当前在贷 × 30日</div>
+        </div>
+        <div class="ins-item">
+          <div class="ins-k">预估年实领</div>
+          <div class="ins-v">${tomorrowNet > 0 ? esc(maskSigned(estYear, 2)) : "–"}</div>
+          <div class="ins-s">按当前在贷 × 365日</div>
+        </div>`;
+    } else {
+      insEl.hidden = true;
+      insEl.innerHTML = "";
+    }
+  }
+
+  const tableEl = document.getElementById("earnTable");
+  tableEl.classList.toggle("earn-split", !!d._all);
   const splitKeys = d._all ? earnSplitKeys(allMeta.rows) : [];
-  const splitHead = splitKeys.map(k => `<th>${esc(displayCcy(k))}</th>`).join("");
-  const splitCells = r => splitKeys.map(k => `<td>${r.parts && r.parts[k] ? "+" + fmt(r.parts[k], 4) : "–"}</td>`).join("");
-  const cols = 4 + splitKeys.length;
   if (!allMeta.rows.length) {
-    table.innerHTML = '<tr><td class="empty" style="border:0">暂无每日收益</td></tr>';
+    tableEl.innerHTML = '<tbody><tr><td class="empty" style="border:0">暂无每日收益</td></tr></tbody>';
   } else if (!lastEarnSeries.length) {
-    table.innerHTML = '<tr><th>日期</th><th>实领收益</th><th>账面收益</th><th>服务费</th></tr>' +
-      `<tr><td class="empty earn-empty" colspan="${cols}">所选日期范围内没有收益记录，换个日期试试，或点「重置」回到近 7 日</td></tr>`;
+    tableEl.innerHTML = '<thead><tr><th>日期</th><th>实领收益</th><th>账面收益</th><th>服务费</th></tr></thead>' +
+      '<tbody><tr><td class="empty earn-empty" colspan="4">所选日期范围内没有收益记录，换个日期试试，或点「重置」回到近 7 日</td></tr></tbody>';
   } else {
-    table.innerHTML = `<tr><th>日期</th><th>${splitKeys.length ? "合计实领" : "实领收益"}</th><th>账面收益</th><th>服务费</th></tr>` +
+    tableEl.innerHTML = `<thead><tr><th>日期</th><th>${splitKeys.length ? "合计实领" : "实领收益"}</th><th>账面收益</th><th>服务费</th></tr></thead><tbody>` +
       lastEarnSeries.map(r => `<tr>
         <td>${esc(r.date)}</td>
-        <td>+${fmt(r.net, 4)}${splitKeys.length ? `<div class="earn-sub">${splitKeys.map(k => `<span>${esc(displayCcy(k))} ${r.parts && r.parts[k] ? "+" + fmt(r.parts[k], 4) : "–"}</span>`).join("")}</div>` : ""}</td>
-        <td>+${fmt(r.gross, 4)}</td>
-        <td>${fmt(r.fee, 4)}${r.fee_estimated ? " ·估" : ""}</td>
-      </tr>`).join("");
+        <td class="earn-net">${esc(maskSigned(r.net, 4))}${splitKeys.length ? `<div class="earn-sub">${splitKeys.map(k => `<span>${esc(displayCcy(k))} ${r.parts && r.parts[k] ? esc(maskSigned(r.parts[k], 4)) : "–"}</span>`).join("")}</div>` : ""}</td>
+        <td>${esc(maskSigned(r.gross, 4))}</td>
+        <td>${esc(maskAmt(r.fee, 4))}${r.fee_estimated ? " ·估" : ""}</td>
+      </tr>`).join("") + "</tbody>";
   }
   document.getElementById("feeNote").textContent = e.fee_note ||
     (feeEst ? "说明：实领来自 Bitfinex 入账；账面/服务费按 15% 平台费估算。预计明日收益是在贷毛利息合计，实际收益为扣15%后的估算，与已入账的今日实领不是同一口径。" :
       "说明：预计明日收益是在贷毛利息合计，实际收益为扣15%后的估算，与已入账的今日实领不是同一口径。");
 
-  const meta = chartMeta;
-  const sum = meta.net;
-  const list = document.getElementById("dayList");
-  const wrap = document.getElementById("chartWrap");
-  const title = document.getElementById("chartTitle");
-  if (list) { list.hidden = true; list.innerHTML = ""; }
-  if (!meta.rows.length) {
-    wrap.classList.remove("show");
-    if (title) title.hidden = true;
-    if (chart) { chart.destroy(); chart = null; }
-    document.getElementById("chartHint").textContent = "暂无每日利息历史";
-  } else {
-    if (title) title.hidden = false;
-    wrap.classList.add("show");
-    const labels = meta.rows.map(x => x.date.slice(5));
-    const values = meta.rows.map(x => x.net);
-    const n = values.length;
-    const pointR = n <= 4 ? 5 : (n <= 14 ? 4 : 3);
-    if (chart) chart.destroy();
-    chart = new Chart(document.getElementById("chart"), {
-      type: "line",
-      data: {
-        labels,
-        datasets: [{
-          label: "每日实领",
-          data: values,
-          borderColor: "#4ade80",
-          backgroundColor: "rgba(74, 222, 128, 0.14)",
-          fill: true,
-          tension: n < 3 ? 0 : 0.3,
-          borderWidth: 2.5,
-          pointRadius: pointR,
-          pointHoverRadius: pointR + 2,
-          pointBackgroundColor: "#4ade80",
-          pointBorderColor: "#0a0f0c",
-          pointBorderWidth: 2,
-          pointHitRadius: 16,
-        }],
-      },
-      options: {
-        maintainAspectRatio: false,
-        interaction: { mode: "index", intersect: false },
-        layout: { padding: { top: 10, right: 10 } },
-        plugins: {
-          legend: { display: false },
-          tooltip: {
-            backgroundColor: "#182119",
-            titleColor: "#f2f7f3",
-            bodyColor: "#4ade80",
-            borderColor: "#2a3a2f",
-            borderWidth: 1,
-            displayColors: false,
-            padding: 10,
-            titleFont: { size: 12, weight: "700" },
-            bodyFont: { size: 13, weight: "800" },
-            callbacks: {
-              title: items => {
-                const i = items[0] && items[0].dataIndex;
-                return (meta.rows[i] && meta.rows[i].date) || "";
-              },
-              label: ctx => "实领 +" + fmt(ctx.parsed.y, 4),
-            },
-          },
-        },
-        scales: {
-          x: {
-            offset: true,
-            ticks: {
-              color: "#9bb0a3",
-              maxRotation: 0,
-              minRotation: 0,
-              autoSkip: true,
-              maxTicksLimit: n <= 6 ? n : 6,
-              font: { size: 11, weight: "700" },
-            },
-            grid: { display: false },
-            border: { color: "#2a3a2f" },
-          },
-          y: {
-            beginAtZero: true,
-            grace: "8%",
-            ticks: {
-              color: "#9bb0a3",
-              font: { size: 11, weight: "700" },
-              maxTicksLimit: 5,
-              callback: v => {
-                if (typeof v !== "number" || !Number.isFinite(v)) return "";
-                if (Math.abs(v) < 1e-9) return "0";
-                return "+" + fmt(v, v < 0.1 ? 3 : 2);
-              },
-            },
-            grid: { color: "#24312a" },
-            border: { color: "#2a3a2f" },
-          },
-        },
-      },
-    });
-    document.getElementById("chartHint").textContent =
-      `近 ${CHART_DAYS} 日 · 实领合计 +${fmt(sum, 2)} · ${n} 个交易日`;
-  }
-
+  renderChart(d, unit);
 }
 
-function renderDetail(d, unit) {
-  const items = d.lent.items || [];
-  const groups = groupLoans(items);
-  const offers = d.offers || [];
-  const lentTotal = Number(d.lent.total) || 0;
-  const sumEl = document.getElementById("lentSummary");
-  if (!groups.length) {
-    sumEl.textContent = "放贷中 · 暂无";
+let ccyChoice = "";
+function renderCurrencyControls(currencies, usable, multi, selected) {
+  const sel = document.getElementById("ccy");
+  const pills = document.getElementById("ccyPills");
+  const options = [];
+  if (multi) options.push({ value: ALL_KEY, label: `全部 (${usable.map(displayCcy).join("+")})`, short: "全部" });
+  for (const c of currencies) options.push({ value: c, label: displayCcy(c), short: displayCcy(c) });
+
+  sel.innerHTML = options.map(o => `<option value="${esc(o.value)}">${esc(o.label)}</option>`).join("");
+  sel.value = selected;
+  sel.onchange = () => { ccyChoice = sel.value; render(true); };
+
+  if (pills && options.length >= 2 && options.length <= 4) {
+    sel.classList.remove("visible-select");
+    pills.innerHTML = options.map(o =>
+      `<button type="button" class="ccy-pill${o.value === selected ? " on" : ""}" role="tab" aria-selected="${o.value === selected}" data-ccy="${esc(o.value)}" title="${esc(o.label)}">${esc(o.short)}</button>`
+    ).join("");
+    pills.onclick = e => {
+      const btn = e.target.closest(".ccy-pill");
+      if (!btn || btn.dataset.ccy === sel.value) return;
+      ccyChoice = btn.dataset.ccy;
+      sel.value = ccyChoice;
+      render(true);
+    };
   } else {
-    sumEl.textContent = `放贷中 · ${items.length} 笔 · 合计 ${fmt(lentTotal, 2)} ${unit}`;
+    if (pills) pills.innerHTML = "";
+    sel.classList.add("visible-select");
   }
-  const tableSum = document.getElementById("lentTableSummary");
-  if (tableSum) {
-    tableSum.textContent = items.length ? `展开逐笔明细表 · ${items.length} 笔` : "展开逐笔明细表 · 暂无";
-  }
-
-  document.getElementById("lentGroups").innerHTML = groups.length ? groups.map(g => {
-    const left = daysLeft(g.expires_ms);
-    const soon = left && (left === "已到期" || left === "不到 1 天" || /^约 [1-3] 天$/.test(left));
-    return `
-    <details class="loan-card">
-      <summary>
-        <div class="loan-head">
-          <div>
-            <div class="loan-count">${g.count} 笔${g._ccy ? " " + ccyTag(g._ccy) : ""}</div>
-            <div class="loan-each">每笔 ${fmt(g.amountEach, 2)} ${esc(g._ccy ? displayCcy(g._ccy) : unit)}</div>
-          </div>
-          <div class="loan-total">${fmt(g.total, 2)}</div>
-        </div>
-        <div class="loan-peek">
-          <span>在贷年化 <b>${fmt(g.apr_pct, 1)}%</b></span>
-          <span>实际年化 <b>${fmt(g.apr_pct * 0.85, 1)}%</b></span>
-          <span class="${soon ? "soon" : ""}">到期 ${esc(left || "–")}</span>
-        </div>
-        <div class="loan-toggle loan-toggle-open">展开交易细节</div>
-        <div class="loan-toggle loan-toggle-close">收起交易细节</div>
-      </summary>
-      <div class="loan-detail">
-        <div class="loan-grid">
-          <div><span>日息</span><b>${fmt(g.rate_pct, 4)}%</b><i>实领 ${fmt(g.rate_pct * 0.85, 4)}%</i></div>
-          <div><span>在贷年化</span><b>${fmt(g.apr_pct, 1)}%</b><i>实际年化 ${fmt(g.apr_pct * 0.85, 1)}%</i></div>
-          <div><span>期限</span><b>${g.period} 天</b></div>
-          <div><span>状态</span><b>${g.used ? "生息中" : "已提供"}</b></div>
-        </div>
-        <div class="loan-expire">
-          <span>到期 ${esc(ts(g.expires_ms))}</span>
-          <strong class="${soon ? "soon" : ""}">${esc(left || "–")}</strong>
-        </div>
-      </div>
-    </details>`;
-  }).join("") : '<div class="empty">目前没有放贷中部位</div>';
-
-  document.getElementById("lentTable").innerHTML = table(
-    [...(d._all ? ["币种"] : []), "状态", "金额", "日利率", "年化", "天数", "开始", "到期"],
-    items.map(p => [
-      ...(d._all ? [ccyTag(p._ccy)] : []),
-      p.used ? '<span class="tag">生息中</span>' : '<span class="tag mute">已提供</span>',
-      fmt(p.amount, 2), fmt(p.rate_pct, 4) + "%", fmt(p.apr_pct, 1) + "%（实际 " + fmt(p.apr_pct * 0.85, 1) + "%）",
-      p.period, ts(p.opened_ms), ts(p.expires_ms),
-    ]));
-
-  document.getElementById("offerTable").innerHTML = offers.length ? offers.map(o => `
-    <div class="offer-card">
-      <div class="offer-head">
-        <div>
-          <div class="loan-count">挂单${o._ccy ? " " + ccyTag(o._ccy) : ""}</div>
-          <div class="loan-each">${esc(ts(o.created_ms))}</div>
-        </div>
-        <div class="offer-amt">${fmt(o.amount, 2)} ${esc(o._ccy ? displayCcy(o._ccy) : unit)}</div>
-      </div>
-      <div class="offer-grid">
-        <div><span>日息</span><b>${fmt(o.rate_pct, 4)}%</b><i>实领 ${fmt(o.rate_pct * 0.85, 4)}%</i></div>
-        <div><span>年化</span><b>${fmt(o.apr_pct, 1)}%</b><i>实际 ${fmt(o.apr_pct * 0.85, 1)}%</i></div>
-        <div><span>期限</span><b>${o.period} 天</b></div>
-        <div><span>状态</span><b>等待成交</b></div>
-      </div>
-    </div>`).join("") : '<div class="empty">当前没有挂单</div>';
-  const offerSum = document.getElementById("offerSummary");
-  if (offerSum) {
-    if (!offers.length) {
-      offerSum.textContent = "挂单等待成交 · 暂无";
-    } else {
-      const offerTotal = offers.reduce((s, o) => s + (Number(o.amount) || 0), 0);
-      offerSum.textContent = `挂单等待成交 · ${offers.length} 笔 · ${fmt(offerTotal, 2)} ${unit}`;
-    }
-  }
-  renderDetailRuns();
 }
 
-let ccyChoice = ""; // 用户手动选过的币种;为空时多币种默认「全部」
-function render() {
+function render(force) {
+  if (!payload) return;
   const sel = document.getElementById("ccy");
   const currencies = orderCcys(Object.keys(payload.currencies || {}));
   const usable = usableCcys();
   const multi = usable.length >= 2;
   const prev = ccyChoice || sel.value;
-  sel.innerHTML = (multi ? `<option value="${ALL_KEY}">全部 (${esc(usable.map(displayCcy).join("+"))})</option>` : "") +
-    currencies.map(c => `<option value="${esc(c)}">${esc(displayCcy(c))}</option>`).join("");
-  if (prev === ALL_KEY && multi) sel.value = ALL_KEY;
-  else if (prev && currencies.includes(prev)) sel.value = prev;
-  else if (multi) sel.value = ALL_KEY;
-  else if (currencies.includes("UST")) sel.value = "UST";
-  else if (currencies[0]) sel.value = currencies[0];
-  sel.onchange = () => { ccyChoice = sel.value; render(); };
+  let ccyKey;
+  if (prev === ALL_KEY && multi) ccyKey = ALL_KEY;
+  else if (prev && currencies.includes(prev)) ccyKey = prev;
+  else if (multi) ccyKey = ALL_KEY;
+  else if (currencies.includes("UST")) ccyKey = "UST";
+  else ccyKey = currencies[0] || "";
 
-  const ccyKey = sel.value || currencies[0];
+  renderCurrencyControls(currencies, usable, multi, ccyKey);
+  lastRenderedMs = payload.generated_ms || 0;
+
   const err = document.getElementById("error");
   let d, unit;
   if (ccyKey === ALL_KEY && multi) {
@@ -1014,7 +1490,6 @@ function render() {
 
   if (d && !d.error) {
     renderOverview(d, unit);
-    renderDetail(d, unit);
   }
   renderStatus();
 }
@@ -1026,23 +1501,8 @@ function maybeRefresh() {
 refresh();
 setInterval(refresh, POLL_MS);
 if (ageTimer) clearInterval(ageTimer);
-ageTimer = setInterval(() => { if (payload) renderStatus(); }, 1000);
+ageTimer = setInterval(updateFreshnessOnly, 1000);
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") maybeRefresh();
 });
 window.addEventListener("focus", maybeRefresh);
-(function applyViewQuery() {
-  const q = new URLSearchParams(location.search);
-  const v = q.get("view");
-  if (v === "detail") setView(v);
-  if (q.get("expand") === "1") {
-    const openFirst = () => {
-      const fold = document.getElementById("lentFold");
-      if (fold) fold.open = true;
-      const card = document.querySelector("details.loan-card");
-      if (card) card.open = true;
-    };
-    openFirst();
-    setTimeout(openFirst, 400);
-  }
-})();
