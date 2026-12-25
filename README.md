@@ -6,7 +6,7 @@
 
 **公开只读看板**：<https://xifeng008.github.io/bitfinex-lending-bot/>
 
-机器人只会提交、撤销放贷挂单，以及尝试收回利率低于下限的「未使用」贷款（`auth/w/funding/offer/submit`、`auth/w/funding/offer/cancel`、`auth/w/funding/close`）。**不会提现、转账，也不会做现货交易。** 已被借走、正在生息的贷款不会被改动。
+机器人只会提交、撤销未成交的放贷挂单（`auth/w/funding/offer/submit`、`auth/w/funding/offer/cancel`）。**不会提现、转账，也不会做现货交易。** 已撮合的贷款一律不动：已被借走、正在生息的贷款（credits）和已撮合但尚未被取用的贷款（未使用 loans）都不会被收回或关闭。
 
 ---
 
@@ -33,7 +33,7 @@
 长跑模式下每 60 秒执行一轮，单次模式只执行一轮：
 
 1. **计算起挂价**：读取公开资金订单簿 `GET /v2/book/{symbol}/P0?len=100` 的累计卖盘深度价，以及公开 ticker 的 FRR，起挂价 = `max(深度参考价, FRR, 0.020%)`。
-2. **检查未使用贷款**：仅当深度参考价 ≥ 该笔未使用贷款利率 + `unused_recall_spread_pct`（0.002%/日）时，才尝试收回并重挂；深度参考价取不到时不收回。已被借走生息的贷款（credits）不动。交易所拒绝收回时，这笔贷款 6 小时内不再重试。
+2. **已撮合贷款不动**：`recall_unused_loans` 默认为 `false`，机器人不查询、也不收回未使用贷款，更不会动已使用的贷款（credits）。只有未成交挂单会被调整。
 3. **调整已有挂单**：在当前利率上挂满 60 分钟后，若仍高于深度参考价，降 0.0007%/日（不低于深度参考价和 0.020%）；已不高于深度参考价则停住排队。降价后重新计时 60 分钟。
 4. **处理零头**：可用余额在 `min_dust_consolidate_size` 与 `min_offer_size` 之间、且有未成交挂单时，撤回最新一笔挂单，把零头并进去重挂。
 5. **挂出新资金**：可用余额减去 `reserve_amount`，若设置了 `max_lend_amount` 还会受总上限约束；然后按约 500 一笔拆分挂出。
@@ -77,7 +77,7 @@
 
 ### 已成交贷款
 
-已被借走、正在生息的贷款（credits）机器人不会收回或改动。放贷一旦成交，就按约定天期持有到期后回流。
+已撮合的贷款，无论是否已被借走生息（credits）还是尚未被取用（未使用 loans），机器人都不会收回或改动。放贷一旦成交，就按约定天期持有到期后回流。
 
 ### 暂停
 
@@ -121,7 +121,8 @@ Bitfinex 的 Auto-Renew 会用利率 0（跟随 FRR）把整笔余额挂出去�
 | `reprice_tolerance_pct` | `0.5` | 旧的相对容差；当前只要利率需要变动就重挂，不受它压制 |
 | `max_period_days` | `120` | 天期上限，程序硬性不超过 120 |
 | `ask_depth_target` | USD `800000`，UST `80000` | 累计卖盘深度门槛，达到该累计金额的卖盘档利率即深度参考价 |
-| `unused_recall_spread_pct` | `0.002` | 未使用贷款收回条件：深度参考价至少高出该贷款利率这么多 |
+| `recall_unused_loans` | `false` | 是否收回未使用贷款；当前关闭，已撮合贷款（已使用和未使用）一律不动 |
+| `unused_recall_spread_pct` | `0.002` | 仅在 `recall_unused_loans` 为 `true` 时生效：深度参考价至少高出该贷款利率这么多才收回 |
 | `consolidate_dust` | `true` | 是否启用零头并单 |
 | `min_dust_consolidate_size` | `5.0` | 触发零头并单所需的最小可用余额；低于此值的残留不并单 |
 | `reserve_amount` | `0` | 留在钱包里不挂出的金额 |

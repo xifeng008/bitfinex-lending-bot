@@ -217,6 +217,7 @@ class FakeClient:
         if path.startswith("auth/r/funding/offers/"):
             return [list(o) for o in self.offers]
         if path.startswith("auth/r/funding/loans/"):
+            self.loan_reads = getattr(self, "loan_reads", 0) + 1
             return [list(o) for o in self.loans]
         if path.startswith("auth/r/funding/credits/"):
             self.credit_reads += 1
@@ -365,20 +366,43 @@ def test_bot_unused_loan_recall_spread_and_credits_untouched():
         _loan(13, 0.0250),  # 0.031 >= 0.027 → 收回
     ]
     credits = [_loan(21, 0.0100)]
+    enabled = dict(USD, recall_unused_loans=True)
     c = FakeClient(loans=loans, credits=credits, book=DEPTH_BOOK_USD)
-    run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
+    run_currency(c, "USD", dict(enabled), dry_run=False, verbose=False)
     assert sorted(c.closed) == [11, 13]
 
     # 市场深度价低:贷款 0.024 < 0.026 但深度价 0.022 没高出 0.002 → 不收回
     low_book = [_row(0.00022, 900000)]
     c2 = FakeClient(loans=[_loan(31, 0.0240)], credits=credits, book=low_book)
-    run_currency(c2, "USD", dict(USD), dry_run=False, verbose=False)
+    run_currency(c2, "USD", dict(enabled), dry_run=False, verbose=False)
     assert c2.closed == []
 
     # 深度价取不到 → 不收回
     c3 = FakeClient(loans=[_loan(41, 0.0100)], book_fail=True)
-    run_currency(c3, "USD", dict(USD), dry_run=False, verbose=False)
+    run_currency(c3, "USD", dict(enabled), dry_run=False, verbose=False)
     assert c3.closed == []
+
+
+def test_recall_unused_loans_disabled_by_default_never_closes(capsys):
+    """recall_unused_loans 默认 false:不查询未使用贷款,也绝不调用 auth/w/funding/close。"""
+    assert USD.get("recall_unused_loans") is False
+    assert UST.get("recall_unused_loans") is False
+    loans = [_loan(11, 0.0240), _loan(13, 0.0100)]
+    credits = [_loan(21, 0.0100)]
+    for ccy, cfg in (("USD", USD), ("UST", UST)):
+        c = FakeClient(loans=loans, credits=credits, book=DEPTH_BOOK_USD)
+        run_currency(c, ccy, dict(cfg), dry_run=False, verbose=True)
+        assert c.closed == []
+        assert getattr(c, "loan_reads", 0) == 0
+        out = capsys.readouterr().out
+        assert "收回未使用贷款" not in out
+        assert "Swap could not be closed" not in out
+    # 配置里完全没有该字段时同样关闭
+    bare = {k: v for k, v in USD.items() if k != "recall_unused_loans"}
+    c = FakeClient(loans=loans, credits=credits, book=DEPTH_BOOK_USD)
+    run_currency(c, "USD", bare, dry_run=False, verbose=False)
+    assert c.closed == []
+    assert getattr(c, "loan_reads", 0) == 0
 
 
 def test_bot_ust_uses_80k_depth_target():

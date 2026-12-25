@@ -368,6 +368,9 @@ def close_unused_loans_below_floor(client: Bitfinex, symbol: str, currency: str,
     不再因为贷款利率低于 min_daily_rate_pct 就收回。
     只打 auth/r/funding/loans(未使用);不会去动 credits(已使用)。
     """
+    # 用户要求(2026-12-25):关闭未使用贷款收回。默认 false,只有显式 recall_unused_loans=true 才会收回。
+    if not bool(cfg.get("recall_unused_loans", False)):
+        return 0
     spread = unused_recall_spread(cfg)
     try:
         loans = client.auth(f"auth/r/funding/loans/{symbol}")
@@ -462,7 +465,7 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
         f"牌价 FRR {frr_s},本轮起始挂价 {start_rate_now:.6f}%/日"
         f" (APR {start_rate_now * 365:.2f}%),保底 {normal_floor:.4f}%/日")
 
-    # 未使用贷款:仅当深度参考价 >= 贷款利率 + 0.002%/日 才收回重挂。已使用 credits 不碰。
+    # 已撮合贷款一律不动:已使用 credits 与未使用 loans 都不收回(recall_unused_loans 默认 false)。
     close_unused_loans_below_floor(client, symbol, currency, cfg, dry_run, depth_rate=depth_rate)
 
     fresh_bands, fills_by_period, book_asks, book_bids = load_pricing_market(client, symbol, cfg)
