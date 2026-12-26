@@ -153,7 +153,7 @@ def load_pricing_market(client: Bitfinex, symbol: str, cfg: dict
     book_bids: list = []
     book_asks: list = []
     try:
-        raw = client.public(f"book/{symbol}/P0?len=100")
+        raw = client.public(f"book/{symbol}/P2?len=100")
         book_bids, book_asks = parse_funding_book(raw, REFERENCE_PERIOD_DAYS)
     except Exception as exc:  # noqa: BLE001 — 没有簿就只用成交清算
         log(f"{symbol}: 取订单簿失败,只用成交清算价 — {exc}")
@@ -358,13 +358,13 @@ def submit_offer(client: Bitfinex, symbol: str, amount: float, rate_pct: float, 
 
 
 
-BOOK_LEN = 250  # P0 每侧最多 250 档;用 250 以免大墙落在 100 档之外
+BOOK_LEN = 250  # P2 每侧最多 250 档;用 250 以免大墙落在 100 档之外
 
 
 def fetch_funding_book(client: Bitfinex, symbol: str) -> list | None:
-    """公开资金订单簿 P0 原始档位。取不到或格式异常时 None。"""
+    """公开资金订单簿 P2(精度 0.0001%) 原始档位。取不到或格式异常时 None。"""
     try:
-        raw = client.public(f"book/{symbol}/P0?len={BOOK_LEN}")
+        raw = client.public(f"book/{symbol}/P2?len={BOOK_LEN}")
     except Exception as exc:  # noqa: BLE001 — 深度取不到时起挂退回 FRR/保底,降价按时间走
         log(f"{symbol}: 取资金订单簿失败,本轮无深度参考价、不识别大墙 — {exc}")
         return None
@@ -375,7 +375,7 @@ def fetch_funding_book(client: Bitfinex, symbol: str) -> list | None:
 
 
 def fetch_ask_depth_rate(client: Bitfinex, symbol: str, cfg: dict) -> float | None:
-    """公开资金订单簿 P0 的累计卖盘深度参考价(日利率%)。取不到时 None。"""
+    """公开资金订单簿 P2(精度 0.0001%) 的累计卖盘深度参考价(日利率%)。取不到时 None。"""
     target = ask_depth_target(cfg)
     if target <= 0:
         return None

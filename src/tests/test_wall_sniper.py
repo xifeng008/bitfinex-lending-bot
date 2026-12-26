@@ -169,7 +169,7 @@ def test_config_has_wall_and_sniper_params():
 def test_book_fetch_uses_250_levels():
     c = FakeClient(book=USD_THICK, available=0)
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
-    assert "book/fUSD/P0?len=250" in c.book_paths
+    assert "book/fUSD/P2?len=250" in c.book_paths
 
 
 # ---------------------------------------------------------------- bucketing
