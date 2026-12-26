@@ -39,7 +39,7 @@ def test_usd_and_ust_independent_configs_with_new_strategy():
         assert c["floor_hold_minutes"] == 0
         assert c["max_period_days"] == 120
         assert c["unused_recall_spread_pct"] == 0.002
-        assert c["max_offer_size"] == 500
+        assert c["max_offer_size"] == 1000
         assert c["min_offer_size"] == 150
         assert c["num_ladder_steps"] == 1
         assert c["consolidate_dust"] is True

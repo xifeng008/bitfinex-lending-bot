@@ -723,19 +723,17 @@ def depth_step_target(current_rate: float, age_minutes: float, depth_rate: float
     - 深度价可用且当前利率 > 深度价:降到 max(当前 - step, 深度价, 保底)。
     - 深度价不可用:按时间降到 max(当前 - step, 保底),不冻结。
     """
-    floor = absolute_floor_pct(cfg)
+    floor = mode_b_floor_pct(cfg)
     cur = float(current_rate)
     if cur < floor - 1e-12:
         return floor
     if age_minutes + 1e-9 < rate_step_minutes(cfg):
         return cur
     step = rate_step_pct(cfg)
-    if depth_rate is not None and cur <= float(depth_rate) + 1e-12:
+    stop = mode_b_depth_floor(depth_rate, cfg)
+    if cur <= stop + 1e-12:
         return cur
-    nxt = cur - step
-    if depth_rate is not None:
-        nxt = max(nxt, float(depth_rate))
-    return max(nxt, floor)
+    return max(cur - step, stop, floor)
 
 
 def unused_recall_spread(cfg: dict) -> float:
@@ -757,15 +755,17 @@ def should_recall_unused_loan(used: bool, loan_rate_pct: float, depth_rate: floa
 # ----------------------------------------------------------------------------
 # 2026-12-26 策略:95% 主仓 + 5% 狙击仓;模式 A 大墙插队(升级版:0.001% 分桶,两阶段 + 真空区)
 # ----------------------------------------------------------------------------
-DEFAULT_WALL_UNDERCUT_PCT = 0.0001
+DEFAULT_WALL_UNDERCUT_PCT = 0.001
 DEFAULT_SNIPER_PCT = 0.0  # 狙击仓已取消:默认 100% 主仓
 DEFAULT_WALL_BUCKET_STEP_PCT = 0.001
-DEFAULT_WALL_BASE_AMOUNT = 900_000.0
+DEFAULT_WALL_BASE_AMOUNT = 800_000.0
 DEFAULT_WALL_CONFIRM_AMOUNT = 600_000.0
-DEFAULT_WALL_DIRECT_FRONT_MIN_AMOUNT = 4_000_000.0  # 第一阶段基础墙 >= 此金额且 >= 保底时,直接以基础墙为目标墙
-DEFAULT_WALL_VACUUM_MAX_AMOUNT = 50_000.0
+DEFAULT_WALL_DIRECT_FRONT_MIN_AMOUNT = 1_500_000.0  # 第一阶段基础墙 >= 此金额且 >= 保底时,直接以基础墙为目标墙
+DEFAULT_WALL_VACUUM_MAX_AMOUNT = 20_000.0  # 仅作记录:真空桶 < 20,000,仍计入累计但不能作为落点
 DEFAULT_WALL_VACUUM_CONSECUTIVE = 3
-DEFAULT_WALL_VACUUM_TARGET_AMOUNT = 100_000.0
+DEFAULT_WALL_VACUUM_TARGET_AMOUNT = 100_000.0  # 旧真空区规则已取消,不再使用
+DEFAULT_WALL_TARGET_MIN_AMOUNT = 50_000.0  # 第二阶段目标墙所在桶本身金额须 >= 此值
+DEFAULT_WALL_STAGE2_MAX_RATE_PCT = 0.045  # 第二阶段最多扫到 0.045%(含)
 WALL_RATE_TOL_PCT = 1e-6  # 判断挂单是否正好在墙前时的浮点容忍(日利率%)
 
 
@@ -865,27 +865,27 @@ def mode_a_scan(book: list, cfg: dict) -> dict:
     if max_bucket < start:
         res["reason"] = "第二阶段起点已超过订单簿最高桶"
         return res
+    cap_bucket = wall_bucket_key(_cfg_float(cfg, "wall_stage2_max_rate_pct", DEFAULT_WALL_STAGE2_MAX_RATE_PCT), step)
+    target_min = _cfg_float(cfg, "wall_target_min_amount", DEFAULT_WALL_TARGET_MIN_AMOUNT)
+    res["cap_bucket"] = cap_bucket
+    if start > cap_bucket:
+        res["reason"] = "第二阶段起点已超过 0.045% 上限"
+        return res
     cum = 0.0
-    thin = 0
-    for b in range(start, max_bucket + 1):
+    # 逐桶累加所有桶(含 < 20,000 的真空桶与空桶);目标墙须同时满足累计达标且该桶本身 >= wall_target_min_amount。
+    for b in range(start, min(max_bucket, cap_bucket) + 1):
         amt = buckets.get(b, 0.0)
         cum += amt
-        if cum >= confirm_need - 1e-9:
+        if cum >= confirm_need - 1e-9 and amt >= target_min - 1e-9:
             res.update(target_bucket=b, target_rate=wall_bucket_rate(b, step), path="normal",
-                       cum_at_target=cum, reason="厚盘累计达标")
+                       cum_at_target=cum, reason="厚盘累计达标且落点桶达标")
             return res
-        thin = thin + 1 if amt < vac_max - 1e-9 else 0
-        if thin >= vac_n:
-            res["vacuum_at"] = b
-            for c in range(b + 1, max_bucket + 1):
-                if buckets.get(c, 0.0) >= vac_target - 1e-9:
-                    res.update(target_bucket=c, target_rate=wall_bucket_rate(c, step), path="vacuum",
-                               reason="真空区后第一档达标")
-                    return res
-            res["reason"] = "真空区后没有 >= 真空目标的桶"
-            return res
-    res["reason"] = "扫到订单簿末尾仍未找到目标墙"
+    if max_bucket >= cap_bucket:
+        res["reason"] = f"第二阶段扫到 0.045% 上限仍未找到目标墙(累计 {cum:,.0f})"
+    else:
+        res["reason"] = f"第二阶段扫到订单簿末尾仍未找到目标墙(累计 {cum:,.0f})"
     return res
+
 
 
 def mode_a_target(book: list, cfg: dict) -> tuple[float, dict] | None:
@@ -964,8 +964,34 @@ def split_sniper_main(available: float, total_capital: float, non_wall_open_amou
     return sniper, main
 
 
-DEFAULT_MODE_B_LOW_DEPTH_THRESHOLD_PCT = 0.030
-DEFAULT_MODE_B_LOW_DEPTH_START_PCT = 0.032
+DEFAULT_MODE_B_LOW_DEPTH_THRESHOLD_PCT = 0.033
+DEFAULT_MODE_B_LOW_DEPTH_START_PCT = 0.033
+DEFAULT_MODE_B_DEPTH_UNDERCUT_PCT = 0.001
+DEFAULT_MODE_B_MIN_DAILY_RATE_PCT = 0.025
+
+
+def mode_b_floor_pct(cfg: dict) -> float:
+    """模式 B 专用下限(默认 0.025%);不低于全局绝对保底。模式 A 与死墙降价仍用全局 0.020%。"""
+    return max(_cfg_float(cfg, "mode_b_min_daily_rate_pct", DEFAULT_MODE_B_MIN_DAILY_RATE_PCT), absolute_floor_pct(cfg))
+
+
+def _depth_or_none(depth_rate):
+    try:
+        return None if depth_rate is None else float(depth_rate)
+    except (TypeError, ValueError):
+        return None
+
+
+def mode_b_depth_floor(depth_rate, cfg: dict) -> float:
+    """模式 B 降价时的深度下限:深度价 > 0.033% 时为 深度价 - 0.001%;深度价 <= 0.033% 时为深度价;取不到时为模式 B 下限。"""
+    floor = mode_b_floor_pct(cfg)
+    d = _depth_or_none(depth_rate)
+    if d is None or d <= 0:
+        return floor
+    threshold = _cfg_float(cfg, "mode_b_low_depth_threshold_pct", DEFAULT_MODE_B_LOW_DEPTH_THRESHOLD_PCT)
+    if d > threshold + 1e-12:
+        d = d - max(0.0, _cfg_float(cfg, "mode_b_depth_undercut_pct", DEFAULT_MODE_B_DEPTH_UNDERCUT_PCT))
+    return max(d, floor)
 
 
 def mode_b_start_rate(depth_rate: float | None, cfg: dict) -> float:
@@ -974,15 +1000,13 @@ def mode_b_start_rate(depth_rate: float | None, cfg: dict) -> float:
     深度价 > mode_b_low_depth_threshold_pct(0.030%) 时按深度价;
     深度价 <= 0.030% 或取不到时按 mode_b_low_depth_start_pct(0.032%)。绝不低于绝对保底。
     """
-    floor = absolute_floor_pct(cfg)
+    floor = mode_b_floor_pct(cfg)
     threshold = _cfg_float(cfg, "mode_b_low_depth_threshold_pct", DEFAULT_MODE_B_LOW_DEPTH_THRESHOLD_PCT)
     low_start = _cfg_float(cfg, "mode_b_low_depth_start_pct", DEFAULT_MODE_B_LOW_DEPTH_START_PCT)
-    try:
-        d = None if depth_rate is None else float(depth_rate)
-    except (TypeError, ValueError):
-        d = None
+    d = _depth_or_none(depth_rate)
     if d is not None and d > 0 and d > threshold + 1e-12:
-        return max(d, floor)
+        undercut = max(0.0, _cfg_float(cfg, "mode_b_depth_undercut_pct", DEFAULT_MODE_B_DEPTH_UNDERCUT_PCT))
+        return max(d - undercut, floor)
     return max(low_start, floor)
 
 

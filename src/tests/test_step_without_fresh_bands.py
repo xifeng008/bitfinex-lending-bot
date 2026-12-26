@@ -149,18 +149,18 @@ def test_floor_020_is_respected_when_not_fresh(mode):
     now_ms = time.time() * 1000
     client = _prepare(mode, [_offer(1, 0.0204, 130, now_ms, period=2)])
     _run(client)
-    assert _submitted_rates(client) == [pytest.approx(0.020, abs=1e-9)]
+    assert _submitted_rates(client) == [pytest.approx(0.025, abs=1e-9)]
     assert int(client.submitted[0]["period"]) == 2
 
 
 @pytest.mark.parametrize("mode", ["cached", "none"])
 def test_at_floor_020_never_drops_lower_even_after_24h(mode):
     now_ms = time.time() * 1000
+    # 模式 B 下限 0.025:0.020 的模式 B 挂单抬回 0.025,之后不再低于 0.025
     client = _prepare(mode, [_offer(1, 0.020, 25 * 60, now_ms, period=2)])
     _run(client)
-    assert client.cancelled == []
-    assert client.submitted == []
-    client2 = _prepare(mode, [_offer(2, 0.020, 60 * 60, now_ms, period=2)])
+    assert _submitted_rates(client) == [pytest.approx(0.025, abs=1e-9)]
+    client2 = _prepare(mode, [_offer(2, 0.025, 60 * 60, now_ms, period=2)])
     _run(client2)
     assert client2.cancelled == []
     assert client2.submitted == []
@@ -192,9 +192,9 @@ def test_new_funds_still_start_at_frr_when_not_fresh(mode):
         else orig(path, body))))(client.auth)
     _run(client)
     rates = _submitted_rates(client)
-    assert len(rates) == 23
+    assert len(rates) == 12
     # 模式 B 起挂不再跟 FRR:深度价低或取不到时起挂 0.032
-    assert all(r == pytest.approx(0.032, abs=1e-7) for r in rates)
+    assert all(r == pytest.approx(0.033, abs=1e-7) for r in rates)
 
 
 @pytest.mark.parametrize("mode", ["cached", "none"])
