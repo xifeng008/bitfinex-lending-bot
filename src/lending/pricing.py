@@ -956,3 +956,30 @@ def split_sniper_main(available: float, total_capital: float, non_wall_open_amou
     if 1e-9 < main < min_size - 1e-9:
         return float(available), 0.0
     return sniper, main
+
+
+DEFAULT_MODE_B_LOW_DEPTH_THRESHOLD_PCT = 0.030
+DEFAULT_MODE_B_LOW_DEPTH_START_PCT = 0.032
+
+
+def mode_b_start_rate(depth_rate: float | None, cfg: dict) -> float:
+    """模式 B 新资金起挂价,不再被 FRR 拉高。
+
+    深度价 > mode_b_low_depth_threshold_pct(0.030%) 时按深度价;
+    深度价 <= 0.030% 或取不到时按 mode_b_low_depth_start_pct(0.032%)。绝不低于绝对保底。
+    """
+    floor = absolute_floor_pct(cfg)
+    threshold = _cfg_float(cfg, "mode_b_low_depth_threshold_pct", DEFAULT_MODE_B_LOW_DEPTH_THRESHOLD_PCT)
+    low_start = _cfg_float(cfg, "mode_b_low_depth_start_pct", DEFAULT_MODE_B_LOW_DEPTH_START_PCT)
+    try:
+        d = None if depth_rate is None else float(depth_rate)
+    except (TypeError, ValueError):
+        d = None
+    if d is not None and d > 0 and d > threshold + 1e-12:
+        return max(d, floor)
+    return max(low_start, floor)
+
+
+def ask_cumulative_amount(book: list) -> float:
+    """资金订单簿卖盘(放贷方挂单)金额合计。"""
+    return sum(amount for _, amount in lender_ask_levels(book))

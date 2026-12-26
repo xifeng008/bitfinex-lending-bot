@@ -67,9 +67,12 @@ from lending.pricing import (
     best_lend_bid,
     clearing_rate,
     ask_depth_rate_from_book,
+    lender_ask_levels,
     ask_depth_target,
     depth_step_target,
     dual_anchor_start_rate,
+    mode_b_start_rate,
+    ask_cumulative_amount,
     is_wall_front_offer,
     mode_a_scan,
     sniper_pct,
@@ -529,8 +532,25 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
     cfg = dict(cfg)
     frr_pct = funding_frr_daily_pct(client, symbol)
     book_raw = fetch_funding_book(client, symbol)
-    depth_rate = (ask_depth_rate_from_book(book_raw, ask_depth_target(cfg))
-                  if book_raw is not None and ask_depth_target(cfg) > 0 else None)
+    book_p3: list | None = None
+    p3_fetched = False
+    depth_target = ask_depth_target(cfg)
+    depth_book = book_raw
+    depth_src = "P2"
+    # 深度价:P2 卖盘满 250 档被截断、且 P2 卖盘累计不足深度门槛时,改用 P3 计算深度价。
+    if (book_raw is not None and depth_target > 0
+            and sum(1 for r in lender_ask_levels(book_raw)) >= BOOK_LEN
+            and ask_cumulative_amount(book_raw) + 1e-9 < depth_target):
+        book_p3 = fetch_funding_book(client, symbol, precision="P3")
+        p3_fetched = True
+        if book_p3 is not None:
+            depth_book, depth_src = book_p3, "P3"
+            log(f"{currency}: 深度参考价:P2 卖盘满 {BOOK_LEN} 档截断且累计 "
+                f"{ask_cumulative_amount(book_raw):,.0f} 不足 {depth_target:,.0f},改用 P3 计算")
+        else:
+            log(f"{currency}: 深度参考价:P2 截断且累计不足 {depth_target:,.0f},P3 取不到,沿用 P2")
+    depth_rate = (ask_depth_rate_from_book(depth_book, depth_target)
+                  if depth_book is not None and depth_target > 0 else None)
     # 模式 A(升级版):0.001% 分桶 → 第一阶段找最近基础墙 → 第二阶段向上累计/真空区找目标墙。
     scan = mode_a_scan(book_raw, cfg) if book_raw is not None else None
     wall = (scan["target_rate"], scan) if scan is not None and scan["target_rate"] is not None else None
@@ -542,7 +562,9 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
                       and isinstance(r[3], (int, float)) and r[3] > 0)
         if p2_asks >= BOOK_LEN:
             log(f"{currency}: 大墙检测:P2 卖盘满 {BOOK_LEN} 档截断且未找到目标墙，自动补扫 P3...")
-            book_p3 = fetch_funding_book(client, symbol, precision="P3")
+            if not p3_fetched:
+                book_p3 = fetch_funding_book(client, symbol, precision="P3")
+                p3_fetched = True
             if book_p3 is None:
                 log(f"{currency}: 大墙检测:P3 订单簿取不到,本轮沿用 P2 结果")
             else:
@@ -555,11 +577,11 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
                     log(f"{currency}: 大墙检测:P3 补扫仍未找到目标墙({scan_p3['reason']})")
     wall_rate_a = wall_front_rate(wall[0], cfg) if wall is not None else None
     normal_floor = float(cfg.get("min_daily_rate_pct", 0.0))
-    start_rate_now = dual_anchor_start_rate(depth_rate, frr_pct, cfg)
+    start_rate_now = mode_b_start_rate(depth_rate, cfg)  # 模式 B 起挂不再被 FRR 拉高
     cfg["preferred_daily_rate_pct"] = start_rate_now
     depth_s = "无" if depth_rate is None else f"{depth_rate:.6f}%/日"
     frr_s = "无" if frr_pct is None else f"{frr_pct:.6f}%/日 (年化 {frr_pct * 365:.2f}%)"
-    log(f"{currency}: 深度参考价(卖盘累计 {ask_depth_target(cfg):,.0f}) {depth_s},"
+    log(f"{currency}: 深度参考价({depth_src} 卖盘累计 {ask_depth_target(cfg):,.0f}) {depth_s},"
         f"牌价 FRR {frr_s},本轮起始挂价 {start_rate_now:.6f}%/日"
         f" (APR {start_rate_now * 365:.2f}%),保底 {normal_floor:.4f}%/日")
     if book_raw is None or scan is None:

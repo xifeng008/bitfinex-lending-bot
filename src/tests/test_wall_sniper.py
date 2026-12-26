@@ -386,7 +386,7 @@ def test_no_wall_all_funds_use_mode_b():
         run_currency(c, ccy, dict(cfg), dry_run=False, verbose=False)
         rates = _rates(c)
         assert len(rates) == 4
-        assert len(set(rates)) == 1 and rates[0] >= 0.036 - 1e-9
+        assert len(set(rates)) == 1 and rates[0] == pytest.approx(0.033)  # 深度价 0.033 > 0.030 → 起挂 0.033
 
 
 def _split(subs, front=0.0279):
@@ -458,7 +458,7 @@ def test_wall_front_offer_does_not_step_down_while_target_persists():
 
 def test_wall_front_offer_steps_down_after_target_gone_when_above_depth():
     now = time.time() * 1000
-    gone = [_row(0.0200, 800_000), _row(0.0280, 300_000)]  # 0.020 桶 >= USD 深度门槛 70 万,且 < 基础墙 100 万
+    gone = [_row(0.0200, 400_000), _row(0.0220, 400_000)]  # 无基础墙;深度价 0.022 < 0.0279
     assert mode_a_target(gone, USD) is None
     c = FakeClient(offers=[_offer(1, 0.0279, 45, now, period=4)], book=gone, frr=0.00036)
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
@@ -580,7 +580,7 @@ def test_mode_a_timeout_same_dead_wall_at_or_below_depth_stays_put():
 
 def test_mode_a_offer_wall_disappeared_falls_back_to_mode_b_regardless_of_timeout():
     now = time.time() * 1000
-    gone = [_row(0.0200, 800_000), _row(0.0280, 300_000)]  # 0.020 桶 >= USD 深度门槛 70 万,且 < 基础墙 100 万
+    gone = [_row(0.0200, 400_000), _row(0.0220, 400_000)]  # 无基础墙;深度价 0.022 < 0.0279
     for n, age in enumerate((10, 300)):
         for t in (OFFER_BORN, OFFER_START_RATE):
             t.clear()
@@ -721,7 +721,7 @@ def test_after_dead_wall_moves_offers_reanchor_to_new_wall():
 def test_dead_wall_memory_cleared_when_mode_a_has_no_target():
     now = time.time() * 1000
     bot.DEAD_WALL_FRONT["USD"] = 0.0279
-    gone = [_row(0.0200, 800_000), _row(0.0280, 300_000)]  # 0.020 桶 >= USD 深度门槛 70 万,且 < 基础墙 100 万
+    gone = [_row(0.0200, 400_000), _row(0.0220, 400_000)]  # 无基础墙;深度价 0.022 < 0.0279
     assert mode_a_target(gone, USD) is None
     c = FakeClient(offers=[_offer(1, 0.0271, 5, now, period=3)], book=gone, frr=0.00036)
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
@@ -865,10 +865,64 @@ def test_new_defaults_rescan_step_and_usd_depth():
     assert wall_rescan_minutes({}) == 10
     assert USD["rate_step_minutes"] == 30 and UST["rate_step_minutes"] == 30
     assert USD["rate_step_pct"] == 0.0008 and UST["rate_step_pct"] == 0.0008
-    assert USD["ask_depth_target"] == 700000 and UST["ask_depth_target"] == 100000
+    assert USD["ask_depth_target"] == 1500000 and UST["ask_depth_target"] == 1500000
     assert USD["wall_hold_max_minutes"] == 120 and UST["wall_hold_max_minutes"] == 120
     # 10 分钟后即可重新对齐
     now = time.time() * 1000
     c = FakeClient(offers=[_offer(1, 0.0279, 10, now, period=3)], book=MOVED_UP, frr=0.00036)
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
     assert c.cancelled == [1] and _rates(c) == [pytest.approx(0.0299)]
+
+
+# ---------------------------------------------------------------- 模式 B:150 万深度、起挂不跟 FRR、P3 深度补扫
+
+def test_mode_b_start_follows_depth_only_above_0030():
+    from lending.pricing import mode_b_start_rate
+    for cfg in (USD, UST):
+        assert cfg["ask_depth_target"] == 1500000
+        assert mode_b_start_rate(0.0350, cfg) == pytest.approx(0.0350)   # > 0.030 → 深度价
+        assert mode_b_start_rate(0.0301, cfg) == pytest.approx(0.0301)
+        assert mode_b_start_rate(0.0300, cfg) == pytest.approx(0.0320)   # <= 0.030 → 0.032
+        assert mode_b_start_rate(0.0210, cfg) == pytest.approx(0.0320)
+        assert mode_b_start_rate(None, cfg) == pytest.approx(0.0320)     # 取不到 → 0.032
+    # 机器人层面:FRR 很高也不拉高起挂
+    c = FakeClient(book=[_row(0.0250, 2_000_000)], frr=0.0009, available=500)
+    run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
+    assert _rates(c) and all(r == pytest.approx(0.032) for r in _rates(c))
+
+
+def test_mode_b_step_down_clamps_to_live_depth():
+    now = time.time() * 1000
+    # 深度价 0.0355:0.0360 - 0.0008 = 0.0352 < 0.0355 → 夹到 0.0355
+    book = [_row(0.0200, 400_000), _row(0.0355, 1_200_000)]
+    c = FakeClient(offers=[_offer(1, 0.0360, 31, now)], book=book, frr=0.0003)
+    run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
+    assert _rates(c) == [pytest.approx(0.0355)]
+    # 深度价 0.0300:正常降 0.0008
+    c2 = FakeClient(offers=[_offer(2, 0.0360, 31, now)], book=[_row(0.0300, 2_000_000)], frr=0.0003)
+    run_currency(c2, "USD", dict(USD), dry_run=False, verbose=False)
+    assert _rates(c2) == [pytest.approx(0.0352)]
+
+
+def _p2_truncated_small():
+    return [_row(0.0200 + i * 0.0001, 1_000) for i in range(250)]  # 累计 25 万 < 150 万
+
+
+def test_depth_uses_p3_when_p2_truncated_and_below_1_5m(capsys):
+    p3 = [_row(0.0310, 400_000), _row(0.0320, 400_000), _row(0.0330, 400_000), _row(0.0340, 400_000)]  # 各档 < 100 万,无模式 A 墙;累计 160 万 → 0.034
+    c = FakeClient(book=_p2_truncated_small(), frr=0.0009, available=500)
+    c.book_p3 = p3
+    run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
+    assert c.book_paths.count("book/fUSD/P3?len=250") == 1  # 深度与模式 A 共用同一次 P3
+    out = capsys.readouterr().out
+    assert "改用 P3 计算" in out
+    assert "深度参考价(P3 卖盘累计 1,500,000) 0.034000%/日" in out
+    assert _rates(c) == [pytest.approx(0.034)]
+
+
+def test_depth_stays_on_p2_when_not_truncated():
+    p2 = [_row(0.0200 + i * 0.0001, 1_000) for i in range(100)]
+    c = FakeClient(book=p2, frr=0.0009, available=500)
+    c.book_p3 = [_row(0.0500, 5_000_000)]
+    run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
+    assert not any("/P3" in p for p in c.book_paths)
