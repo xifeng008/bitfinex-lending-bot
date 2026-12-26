@@ -877,13 +877,18 @@ def mode_a_scan(book: list, cfg: dict) -> dict:
         res["reason"] = "第二阶段起点已超过 0.045% 上限"
         return res
     cum = 0.0
-    # 逐桶累加所有桶(含 < 20,000 的真空桶与空桶);目标墙须同时满足累计达标且该桶本身 >= wall_target_min_amount。
+    # 逐桶累加所有桶(含 < 20,000 的真空桶与空桶);目标墙为第一个满足 累计 >= wall_confirm_amount 或 该桶本身 >= wall_target_min_amount 的桶。
     for b in range(start, min(max_bucket, cap_bucket) + 1):
         amt = buckets.get(b, 0.0)
         cum += amt
-        if cum >= confirm_need - 1e-9 and amt >= target_min - 1e-9:
+        # 落点条件为「或」:累计 >= wall_confirm_amount,或该桶本身 >= wall_target_min_amount,任一满足即停。
+        cum_ok = cum >= confirm_need - 1e-9
+        bucket_ok = amt >= target_min - 1e-9
+        if cum_ok or bucket_ok:
+            why = ("累计达标且单桶达标" if cum_ok and bucket_ok
+                   else "累计达标" if cum_ok else "单桶金额达标")
             res.update(target_bucket=b, target_rate=wall_bucket_rate(b, step), path="normal",
-                       cum_at_target=cum, reason="厚盘累计达标且落点桶达标")
+                       cum_at_target=cum, reason=f"第二阶段{why}")
             return res
     if max_bucket >= cap_bucket:
         res["reason"] = f"第二阶段扫到 0.045% 上限仍未找到目标墙(累计 {cum:,.0f})"
