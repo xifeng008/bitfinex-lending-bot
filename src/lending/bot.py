@@ -70,6 +70,9 @@ from lending.pricing import (
     lender_ask_levels,
     ask_depth_target,
     depth_step_target,
+    dead_wall_step_target,
+    rate_step_minutes,
+    rate_step_pct,
     dual_anchor_start_rate,
     mode_b_start_rate,
     ask_cumulative_amount,
@@ -720,6 +723,7 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
         # 年龄按交易所挂单创建时间计算,长跑重启后同样成立。
         wall_age_min = max(0.0, (now_ms - created_ms) / 60_000)
         mode_a_retarget = False
+        dead_wall_step = None  # "timeout"=刚超时立即降;"continue"=死墙降价途中
         if wall is not None and wall_rate_a is not None:
             if abs(rate_now - wall_rate_a) <= 1e-6:
                 if not wall_hold_timed_out(wall_age_min, cfg):
@@ -728,20 +732,26 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
                             f"大墙仍在,已守 {wall_age_min:.0f}/{wall_hold_max_minutes(cfg):.0f} 分钟,不降价")
                     continue
                 DEAD_WALL_FRONT[currency] = float(wall_rate_a)
+                dead_wall_step = "timeout"
                 log(f"{currency}: 挂单 #{oid} {amount_s(offer)} @ {rate_now:.4f}%/日 守在大墙前已 {wall_age_min:.0f} 分钟"
-                    f"(>= {wall_hold_max_minutes(cfg):.0f}),死墙超时释放,改按模式 B 降价")
+                    f"(>= {wall_hold_max_minutes(cfg):.0f}),死墙超时释放,从当前利率直接降价(不回到深度价,不夹深度价)")
             else:
                 dead = DEAD_WALL_FRONT.get(currency)
                 dead_same = dead is not None and abs(dead - float(wall_rate_a)) <= 1e-6
                 rescan = wall_rescan_minutes(cfg)
                 if dead_same:
+                    dead_wall_step = "continue"
                     if verbose:
                         log(f"{currency}: 挂单 #{oid} @ {rate_now:.4f}%/日 不回到刚超时的死墙前价 "
-                            f"{wall_rate_a:.4f}%/日,继续按模式 B")
+                            f"{wall_rate_a:.4f}%/日,继续死墙降价(每 {rate_step_minutes(cfg):.0f} 分钟降 "
+                            f"{rate_step_pct(cfg):.4f}%,只以保底为下限)")
                 elif rescan > 0 and wall_age_min + 1e-9 >= rescan:
                     mode_a_retarget = True
         if mode_a_retarget:
             target = float(wall_rate_a)
+        elif dead_wall_step is not None:
+            target = dead_wall_step_target(rate_now, step_age_min, cfg,
+                                           immediate=(dead_wall_step == "timeout"))
         else:
             target = depth_step_target(rate_now, step_age_min, depth_rate, cfg)
         # 天期只由挂单利率决定,旧的「改挂短/长天期市场」不再单独触发撤单重挂,

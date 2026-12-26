@@ -896,7 +896,7 @@ def mode_a_target(book: list, cfg: dict) -> tuple[float, dict] | None:
     return res["target_rate"], res
 
 
-DEFAULT_WALL_HOLD_MAX_MINUTES = 120.0  # 模式 A 墙前挂单最长守候时间(分钟),超时释放回模式 B
+DEFAULT_WALL_HOLD_MAX_MINUTES = 80.0  # 模式 A 墙前挂单最长守候时间(分钟),超时作为死墙释放并直接降价
 DEFAULT_WALL_RESCAN_MINUTES = 10.0  # 模式 A 每隔多少分钟按最新盘口重新对齐已有挂单
 
 
@@ -989,3 +989,20 @@ def mode_b_start_rate(depth_rate: float | None, cfg: dict) -> float:
 def ask_cumulative_amount(book: list) -> float:
     """资金订单簿卖盘(放贷方挂单)金额合计。"""
     return sum(amount for _, amount in lender_ask_levels(book))
+
+
+def dead_wall_step_target(current_rate: float, age_minutes: float, cfg: dict,
+                          immediate: bool = False) -> float:
+    """死墙超时后的降价:从当前挂单利率直接降,只以绝对保底 0.020% 为下限,不夹到深度参考价。
+
+    - immediate=True(刚满 wall_hold_max_minutes 超时的那一轮):立即降一档 rate_step_pct。
+    - 之后:在当前利率上挂满 rate_step_minutes 才再降一档。
+    - 已在/低于绝对保底:停在保底。
+    """
+    floor = absolute_floor_pct(cfg)
+    cur = float(current_rate)
+    if cur <= floor + 1e-12:
+        return floor
+    if not immediate and age_minutes + 1e-9 < rate_step_minutes(cfg):
+        return cur
+    return max(cur - rate_step_pct(cfg), floor)
