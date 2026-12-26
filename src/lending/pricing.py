@@ -102,14 +102,15 @@ def split_amount(available: float, cfg: dict) -> list[float]:
 PERIOD_BAND_120_PCT = 0.070   # >= 0.070%/日 → 120 天
 PERIOD_BAND_60_PCT = 0.045    # 0.045 ~ 0.070%/日(不含 0.070)→ 60 天
 PERIOD_BAND_30_PCT = 0.030    # 0.030 ~ 0.045%/日(不含 0.045)→ 30 天
-PERIOD_BAND_4_PCT = 0.024     # 0.024 ~ 0.030%/日(不含 0.030)→ 4 天;低于 0.024 → 2 天
+PERIOD_BAND_3_PCT = 0.026     # 0.026 ~ 0.030%/日(不含 0.030)→ 3 天;低于 0.026 → 2 天
+PERIOD_BAND_4_PCT = PERIOD_BAND_3_PCT      # 兼容旧名
 PERIOD_BAND_LONG_PCT = PERIOD_BAND_30_PCT  # 兼容旧名
-PERIOD_BAND_MID_PCT = PERIOD_BAND_4_PCT    # 兼容旧名
+PERIOD_BAND_MID_PCT = PERIOD_BAND_3_PCT    # 兼容旧名
 _BAND_EPS = 1e-9              # 浮点误差容忍,避免 0.0299999999 被判到下一档
 
 
 def period_for_rate(rate_pct: float) -> int:
-    """按挂单自身日利率%(每日)决定天期:>=0.070 → 120;>=0.045 → 60;>=0.030 → 30;>=0.024 → 4;否则 2。"""
+    """按挂单自身日利率%(每日)决定天期:>=0.070 → 120;>=0.045 → 60;>=0.030 → 30;>=0.026 → 3;否则 2。"""
     rate = float(rate_pct)
     if rate >= PERIOD_BAND_120_PCT - _BAND_EPS:
         return 120
@@ -117,8 +118,8 @@ def period_for_rate(rate_pct: float) -> int:
         return 60
     if rate >= PERIOD_BAND_30_PCT - _BAND_EPS:
         return 30
-    if rate >= PERIOD_BAND_4_PCT - _BAND_EPS:
-        return 4
+    if rate >= PERIOD_BAND_3_PCT - _BAND_EPS:
+        return 3
     return MIN_PERIOD_DAYS
 
 
@@ -757,7 +758,7 @@ def should_recall_unused_loan(used: bool, loan_rate_pct: float, depth_rate: floa
 # 2026-12-26 策略:95% 主仓 + 5% 狙击仓;模式 A 大墙插队(升级版:0.001% 分桶,两阶段 + 真空区)
 # ----------------------------------------------------------------------------
 DEFAULT_WALL_UNDERCUT_PCT = 0.0001
-DEFAULT_SNIPER_PCT = 0.05
+DEFAULT_SNIPER_PCT = 0.0  # 狙击仓已取消:默认 100% 主仓
 DEFAULT_WALL_BUCKET_STEP_PCT = 0.001
 DEFAULT_WALL_BASE_AMOUNT = 1_500_000.0
 DEFAULT_WALL_CONFIRM_AMOUNT = 1_000_000.0
@@ -887,12 +888,19 @@ def mode_a_target(book: list, cfg: dict) -> tuple[float, dict] | None:
     return res["target_rate"], res
 
 
-DEFAULT_WALL_HOLD_MAX_MINUTES = 120.0  # 模式 A 墙前挂单最长守候时间(分钟),超时释放回模式 B
+DEFAULT_WALL_HOLD_MAX_MINUTES = 60.0  # 模式 A 墙前挂单最长守候时间(分钟),超时释放回模式 B
+DEFAULT_WALL_RESCAN_MINUTES = 15.0  # 模式 A 每隔多少分钟按最新盘口重新对齐已有挂单
 
 
 def wall_hold_max_minutes(cfg: dict) -> float:
     """模式 A 墙前挂单最长守候分钟数。缺失或无效时默认 120;<= 0 表示不设超时(一直守到墙消失)。"""
     return _cfg_float(cfg, "wall_hold_max_minutes", DEFAULT_WALL_HOLD_MAX_MINUTES)
+
+
+def wall_rescan_minutes(cfg: dict) -> float:
+    """模式 A 重新扫盘并对齐已有挂单的间隔(分钟)。缺失或无效时默认 15;<= 0 表示不对齐。"""
+    raw = _cfg_float(cfg, "wall_rescan_minutes", DEFAULT_WALL_RESCAN_MINUTES)
+    return raw
 
 
 def wall_hold_timed_out(offer_age_minutes: float, cfg: dict) -> bool:

@@ -117,8 +117,8 @@ def test_dust_merge_keeps_decayed_rate_not_frr():
     assert abs(rate_pct - 0.0319) < 1e-12
     assert period_for_rate(rate_pct) == 30
     assert pick_period(rate_pct, 30, 0.05, STEP) == 30
-    assert period_for_rate(0.029) == 4
-    assert pick_period(0.029, 30, 0.05, STEP) == 4
+    assert period_for_rate(0.029) == 3
+    assert pick_period(0.029, 30, 0.05, STEP) == 3
 
 
 def test_min_dust_consolidate_size_from_config():

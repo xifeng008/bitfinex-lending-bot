@@ -78,6 +78,7 @@ from lending.pricing import (
     wall_front_rate,
     wall_hold_max_minutes,
     wall_hold_timed_out,
+    wall_rescan_minutes,
     should_recall_unused_loan,
     unused_recall_spread,
     destination_rate,
@@ -112,6 +113,9 @@ OFFER_AT_FLOOR_SINCE: dict[int, float] = {}
 # 每个币别上次「零头并单」的时间戳(epoch 秒)。每分钟为 0.01 撤单重挂会丢掉簿上排队位置,
 # 还会清掉 OFFER_BORN 让新单从 start_percentile 重来。
 LAST_DUST_AT: dict[str, float] = {}
+# 每个币别最近一次「超时释放」的模式 A 墙前价(死墙)。进程内记忆;长跑重启后清空,
+# 最坏情况是重启后把已降价的单重新对齐回同一死墙一次,之后再次超时释放。
+DEAD_WALL_FRONT: dict[str, float] = {}
 # 交易所拒绝收回的未使用贷款 ID → 下次可再试的时间(epoch 秒)
 CLOSE_FAIL_UNTIL: dict[int, float] = {}
 CLOSE_RETRY_SECONDS = 6 * 3600
@@ -558,9 +562,16 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
                 stage2 = (f"第二阶段:厚盘累计 {scan['cum_at_target']:,.0f} 达标,"
                           f"目标墙桶 {scan['target_rate']:.3f}%/日")
             log(f"{currency}: 大墙检测:{stage1};{stage2} → 模式 A 生效,"
-                f"主仓挂墙前 {wall_rate_a:.6f}%/日,不降价;狙击仓按模式 B")
+                f"主仓挂墙前 {wall_rate_a:.6f}%/日,不降价")
         else:
             log(f"{currency}: 大墙检测:{stage1};{scan['reason']} → 全部按模式 B")
+
+    # 死墙记忆:模式 A 没有目标墙,或目标墙前价已变成别的价位时清除。
+    if book_raw is not None and (wall is None or wall_rate_a is None):
+        DEAD_WALL_FRONT.pop(currency, None)
+    elif currency in DEAD_WALL_FRONT and abs(DEAD_WALL_FRONT[currency] - float(wall_rate_a)) > 1e-6:
+        log(f"{currency}: 目标墙前价已从死墙 {DEAD_WALL_FRONT[currency]:.4f}%/日 变为 {wall_rate_a:.4f}%/日,清除死墙记忆")
+        DEAD_WALL_FRONT.pop(currency, None)
 
     # 已撮合贷款一律不动:已使用 credits 与未使用 loans 都不收回(recall_unused_loans 默认 false)。
     close_unused_loans_below_floor(client, symbol, currency, cfg, dry_run, depth_rate=depth_rate)
@@ -655,20 +666,34 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
         # 在「当前利率」上挂了多久。降价重挂后出生时间重置为当下,每档至少间隔
         # rate_step_minutes;零头并单继承原出生时间;进程重启后用交易所创建时间播种。
         step_age_min = (now_ms - born) / 60_000
-        # 模式 A 墙前挂单:所守的大墙仍在(且模式 A 仍有效)时不降价。
-        # 无状态判断:只看当前订单簿与挂单利率,长跑重启后同样成立。
-        if book_raw is not None and is_wall_front_offer(rate_now, book_raw, cfg):
-            # 2 小时超时熔断:按交易所挂单创建时间计算守候时长,长跑重启后同样成立。
-            wall_age_min = max(0.0, (now_ms - created_ms) / 60_000)
-            if not wall_hold_timed_out(wall_age_min, cfg):
-                if verbose:
-                    log(f"{currency}: 挂单 #{oid} {amount_s(offer)} @ {rate_now:.4f}%/日 守在大墙前(模式 A),"
-                        f"大墙仍在,已守 {wall_age_min:.0f}/{wall_hold_max_minutes(cfg):.0f} 分钟,不降价")
-                continue
-            # 超时且仍是同一墙前价:不在原价撤单重挂(保住排队位置),释放墙前锁定,交给下面的模式 B 降价。
-            log(f"{currency}: 挂单 #{oid} {amount_s(offer)} @ {rate_now:.4f}%/日 守在大墙前已 {wall_age_min:.0f} 分钟"
-                f"(>= {wall_hold_max_minutes(cfg):.0f}),超时释放,改按模式 B 降价")
-        target = depth_step_target(rate_now, step_age_min, depth_rate, cfg)
+        # 模式 A:墙前挂单守候 / 60 分钟死墙超时 / 每 15 分钟按最新目标墙重新对齐。
+        # 年龄按交易所挂单创建时间计算,长跑重启后同样成立。
+        wall_age_min = max(0.0, (now_ms - created_ms) / 60_000)
+        mode_a_retarget = False
+        if wall is not None and wall_rate_a is not None:
+            if abs(rate_now - wall_rate_a) <= 1e-6:
+                if not wall_hold_timed_out(wall_age_min, cfg):
+                    if verbose:
+                        log(f"{currency}: 挂单 #{oid} {amount_s(offer)} @ {rate_now:.4f}%/日 守在大墙前(模式 A),"
+                            f"大墙仍在,已守 {wall_age_min:.0f}/{wall_hold_max_minutes(cfg):.0f} 分钟,不降价")
+                    continue
+                DEAD_WALL_FRONT[currency] = float(wall_rate_a)
+                log(f"{currency}: 挂单 #{oid} {amount_s(offer)} @ {rate_now:.4f}%/日 守在大墙前已 {wall_age_min:.0f} 分钟"
+                    f"(>= {wall_hold_max_minutes(cfg):.0f}),死墙超时释放,改按模式 B 降价")
+            else:
+                dead = DEAD_WALL_FRONT.get(currency)
+                dead_same = dead is not None and abs(dead - float(wall_rate_a)) <= 1e-6
+                rescan = wall_rescan_minutes(cfg)
+                if dead_same:
+                    if verbose:
+                        log(f"{currency}: 挂单 #{oid} @ {rate_now:.4f}%/日 不回到刚超时的死墙前价 "
+                            f"{wall_rate_a:.4f}%/日,继续按模式 B")
+                elif rescan > 0 and wall_age_min + 1e-9 >= rescan:
+                    mode_a_retarget = True
+        if mode_a_retarget:
+            target = float(wall_rate_a)
+        else:
+            target = depth_step_target(rate_now, step_age_min, depth_rate, cfg)
         # 天期只由挂单利率决定,旧的「改挂短/长天期市场」不再单独触发撤单重挂,
         # 否则会在利率不变时反复撤单并把 40 分钟降价计时清零。
         if abs(target - rate_now) <= 1e-9:
@@ -794,7 +819,7 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
     # 95% 主仓 / 5% 狙击仓:有模式 A 目标墙时,狙击仓剩余额度内的新资金走模式 B,其余走模式 A 墙前;
     # 没有目标墙时全部走模式 B。
     portions: list[tuple[float, str, float | None]] = []  # (金额, 模式标签, 固定利率或 None=模式 B)
-    if wall is not None and book_raw is not None:
+    if wall is not None and book_raw is not None and sniper_pct(cfg) > 0:
         live_after = live_offers_or_snapshot(client, symbol, offers, repriced, dry_run)
         non_wall_open = 0.0
         for o in live_after:
@@ -814,7 +839,8 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
         if main_amt > 0:
             portions.append((main_amt, "主仓·模式 A 墙前", wall_rate_a))
     else:
-        portions.append((available, "模式 B", None))
+        portions.append((available, "主仓·模式 A 墙前" if wall is not None else "模式 B",
+                         wall_rate_a if wall is not None else None))
 
     plan: list[tuple[float, float, int, int, str]] = []
     for part_amount, label, fixed_rate in portions:

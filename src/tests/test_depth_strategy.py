@@ -147,7 +147,7 @@ def test_no_24h_pause_at_old_floor():
 # ---------------------------------------------------------------- periods
 
 @pytest.mark.parametrize("rate,days", [
-    (0.0239, 2), (0.024, 4), (0.0299, 4), (0.030, 30),
+    (0.0239, 2), (0.0259, 2), (0.026, 3), (0.0299, 3), (0.030, 30),
     (0.0449, 30), (0.045, 60), (0.0699, 60), (0.070, 120),
     (0.15, 120), (0.020, 2),
 ])
@@ -339,7 +339,7 @@ def test_bot_steps_even_without_fresh_30d_trades_and_when_book_fails():
     run_currency(c2, "USD", dict(USD), dry_run=False, verbose=False)
     # 深度价取不到:仍按时间降 0.0008,且穿过旧的 0.026 停顿
     assert _rates(c2) == [pytest.approx(0.0252)]
-    assert _periods(c2) == [4]
+    assert _periods(c2) == [2]
 
 
 def test_bot_does_not_step_before_40_minutes():
