@@ -383,7 +383,7 @@ def test_no_wall_all_funds_use_mode_b():
         c = FakeClient(book=NO_WALL_BOOK, frr=0.00036, available=2000, credits=CAPITAL_CREDITS)
         run_currency(c, ccy, dict(cfg), dry_run=False, verbose=False)
         rates = _rates(c)
-        assert len(rates) == 2
+        assert len(rates) == 1
         assert len(set(rates)) == 1 and rates[0] == pytest.approx(0.033)  # 深度价 0.028 <= 0.033 → 起挂 0.033
 
 
@@ -1072,7 +1072,7 @@ def test_1755_config_values():
         assert c["mode_b_depth_undercut_pct"] == 0.001
         assert c["mode_b_min_daily_rate_pct"] == 0.025
         assert c["min_daily_rate_pct"] == 0.02 and c["absolute_min_daily_rate_pct"] == 0.02
-        assert c["max_offer_size"] == 1000
+        assert c["max_offer_size"] == 2000
     assert USD["wall_base_amount"] == 800000 and UST["wall_base_amount"] == 400000
     assert USD["wall_confirm_amount"] == 600000 and UST["wall_confirm_amount"] == 300000
     assert USD["ask_depth_target"] == 300000 and UST["ask_depth_target"] == 200000

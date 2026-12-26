@@ -94,9 +94,9 @@ USD 与 USDT 各自独立计算。狙击仓已取消（`sniper_pct = 0`）：全
 
 程序把天期限制在 2～120 天之间（`MIN_PERIOD_DAYS = 2`、`MAX_PERIOD_DAYS = 120`），`max_period_days` 设得更大也会被压回 120。
 
-### 金额：每笔约 1000 UST
+### 金额：每笔约 2000 UST
 
-`num_ladder_steps = 1` 时按 `max_offer_size = 1000` 拆分：笔数 = ⌈可挂资金 ÷ 1000⌉，再保证每笔不低于 `min_offer_size = 150`。金额一律向下取整到 0.01。例如 2,400 UST 拆成 3 笔 800，1,400 UST 拆成 2 笔 700。
+`num_ladder_steps = 1` 时按 `max_offer_size = 2000` 拆分：笔数 = ⌈可挂资金 ÷ 2000⌉，再保证每笔不低于 `min_offer_size = 150`。金额一律向下取整到 0.01。例如 4,800 UST 拆成 3 笔 1,600，2,800 UST 拆成 2 笔 1,400。
 
 ### 零头并单与重启
 
@@ -140,7 +140,7 @@ Bitfinex 的 Auto-Renew 会用利率 0（跟随 FRR）把整笔余额挂出去�
 |---|---|---|
 | `enabled` | UST `true`，USD `true` | 是否启用该币种 |
 | `min_offer_size` | `150` | 最小挂单金额（Bitfinex 对 USD/UST 的下限为 150） |
-| `max_offer_size` | `1000` | 单笔挂单目标上限，约 1000 一笔 |
+| `max_offer_size` | `2000` | 单笔挂单目标上限，约 2000 一笔 |
 | `num_ladder_steps` | `1` | `1` 表示按约 `max_offer_size` 拆分；大于 1 时启用旧的阶梯拆分方式 |
 | `preferred_daily_rate_pct` | `0.020` | 旧的起始价后备；当前模式 B 起挂价由深度参考价决定，程序每轮覆盖 |
 | `mode_b_low_depth_threshold_pct` | `0.033` | 模式 B 深度参考价不高于此值时，起挂改用 `mode_b_low_depth_start_pct` |

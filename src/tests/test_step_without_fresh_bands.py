@@ -192,7 +192,7 @@ def test_new_funds_still_start_at_frr_when_not_fresh(mode):
         else orig(path, body))))(client.auth)
     _run(client)
     rates = _submitted_rates(client)
-    assert len(rates) == 12
+    assert len(rates) == 6
     # 模式 B 起挂不再跟 FRR:深度价低或取不到时起挂 0.032
     assert all(r == pytest.approx(0.033, abs=1e-7) for r in rates)
 
