@@ -386,7 +386,7 @@ def test_no_wall_all_funds_use_mode_b():
         run_currency(c, ccy, dict(cfg), dry_run=False, verbose=False)
         rates = _rates(c)
         assert len(rates) == 4
-        assert len(set(rates)) == 1 and rates[0] == pytest.approx(0.033)  # 深度价 0.033 > 0.030 → 起挂 0.033
+        assert len(set(rates)) == 1 and rates[0] == pytest.approx(0.032)  # 深度价 0.028 <= 0.030 → 起挂 0.032
 
 
 def _split(subs, front=0.0279):
@@ -866,7 +866,7 @@ def test_new_defaults_rescan_step_and_usd_depth():
     assert wall_rescan_minutes({}) == 10
     assert USD["rate_step_minutes"] == 30 and UST["rate_step_minutes"] == 30
     assert USD["rate_step_pct"] == 0.0008 and UST["rate_step_pct"] == 0.0008
-    assert USD["ask_depth_target"] == 1500000 and UST["ask_depth_target"] == 1500000
+    assert USD["ask_depth_target"] == 300000 and UST["ask_depth_target"] == 200000
     assert USD["wall_hold_max_minutes"] == 80 and UST["wall_hold_max_minutes"] == 80
     # 10 分钟后即可重新对齐
     now = time.time() * 1000
@@ -880,7 +880,7 @@ def test_new_defaults_rescan_step_and_usd_depth():
 def test_mode_b_start_follows_depth_only_above_0030():
     from lending.pricing import mode_b_start_rate
     for cfg in (USD, UST):
-        assert cfg["ask_depth_target"] == 1500000
+        assert cfg["ask_depth_target"] == (300000 if cfg is USD else 200000)
         assert mode_b_start_rate(0.0350, cfg) == pytest.approx(0.0350)   # > 0.030 → 深度价
         assert mode_b_start_rate(0.0301, cfg) == pytest.approx(0.0301)
         assert mode_b_start_rate(0.0300, cfg) == pytest.approx(0.0320)   # <= 0.030 → 0.032
@@ -895,7 +895,7 @@ def test_mode_b_start_follows_depth_only_above_0030():
 def test_mode_b_step_down_clamps_to_live_depth():
     now = time.time() * 1000
     # 深度价 0.0355:0.0360 - 0.0008 = 0.0352 < 0.0355 → 夹到 0.0355
-    book = [_row(0.0200, 400_000), _row(0.0355, 1_200_000)]
+    book = [_row(0.0200, 100_000), _row(0.0355, 1_200_000)]  # USD 30 万深度在 0.0355
     c = FakeClient(offers=[_offer(1, 0.0360, 31, now)], book=book, frr=0.0003)
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
     assert _rates(c) == [pytest.approx(0.0355)]
@@ -917,8 +917,8 @@ def test_depth_uses_p3_when_p2_truncated_and_below_1_5m(capsys):
     assert c.book_paths.count("book/fUSD/P3?len=250") == 1  # 深度与模式 A 共用同一次 P3
     out = capsys.readouterr().out
     assert "改用 P3 计算" in out
-    assert "深度参考价(P3 卖盘累计 1,500,000) 0.034000%/日" in out
-    assert _rates(c) == [pytest.approx(0.034)]
+    assert "深度参考价(P3 卖盘累计 300,000) 0.031000%/日" in out
+    assert _rates(c) == [pytest.approx(0.031)]  # 深度价 0.031 > 0.030 → 起挂 0.031
 
 
 def test_depth_stays_on_p2_when_not_truncated():
