@@ -4,7 +4,7 @@ const earnFilter = { from: "", to: "", preset: "7" };
 let chartRange = "14";
 let chartType = "line"; // "line" | "bar" | "cum"
 let posTab = "lent"; // "lent" | "offers"
-let posMatFilter = null; // null | 3 | 7 | 30
+let posMatFilter = null; // null | "7" | "30" | "gt30"
 let posSort = { key: "rate", dir: "desc" }; // "rate" | "amount" | "days"
 const expandedPosGroups = new Set();
 let lastPosCtx = null;
@@ -249,9 +249,9 @@ function bindStaticControls() {
     matStrip.dataset.bound = "1";
     matStrip.addEventListener("click", e => {
       const pill = e.target.closest(".mat-pill");
-      if (!pill || !pill.dataset.days) return;
-      const days = Number(pill.dataset.days);
-      posMatFilter = posMatFilter === days ? null : days;
+      const key = pill && pill.dataset.mat;
+      if (!key) return;
+      posMatFilter = posMatFilter === key ? null : key;
       if (lastPosCtx) renderPositionCard(lastPosCtx.d, lastPosCtx.unit);
     });
   }
@@ -547,19 +547,39 @@ function groupByRate(items) {
   });
 }
 
+// 到期分桶:「7 日内」「30 日内」为累计口径,「30 日以上」为剩余 > 30 天(含 60/120 天长单)。
+const MATURITY_BUCKETS = [
+  { key: "7", lab: "7 日内到期", soon: true },
+  { key: "30", lab: "30 日内到期", soon: false },
+  { key: "gt30", lab: "30 日以上", soon: false },
+];
+
+function maturityDaysLeft(p, now) {
+  if (!p || !p.expires_ms) return null;
+  return (Number(p.expires_ms) - now) / 86400000;
+}
+
+function matchesMaturityFilter(days, key) {
+  if (days == null || !isFinite(days)) return false;
+  if (key === "gt30") return days > 30;
+  if (key === "7") return days <= 7;
+  if (key === "30") return days <= 30;
+  return false;
+}
+
+function maturityFilterLabel(key) {
+  return key === "gt30" ? "30 日以上到期" : key + " 日内到期";
+}
+
 function computeMaturityBuckets(items, total) {
   const now = Date.now();
-  const buckets = [
-    { lab: "3 日内到期", maxDays: 3, amt: 0, count: 0, soon: true },
-    { lab: "7 日内到期", maxDays: 7, amt: 0, count: 0, soon: false },
-    { lab: "30 日内到期", maxDays: 30, amt: 0, count: 0, soon: false },
-  ];
+  const buckets = MATURITY_BUCKETS.map(b => ({ ...b, amt: 0, count: 0 }));
   for (const p of items || []) {
-    if (!p.expires_ms) continue;
-    const days = (p.expires_ms - now) / 86400000;
+    const days = maturityDaysLeft(p, now);
+    if (days == null) continue;
     const amt = Number(p.amount) || 0;
     for (const b of buckets) {
-      if (days <= b.maxDays) {
+      if (matchesMaturityFilter(days, b.key)) {
         b.amt += amt;
         b.count += 1;
       }
@@ -579,10 +599,10 @@ function renderMaturityStrip(hostId, items, total) {
   const buckets = computeMaturityBuckets(items, total);
   el.hidden = false;
   el.innerHTML = buckets.map(b => {
-    const isActive = posMatFilter === b.maxDays;
+    const isActive = posMatFilter === b.key;
     const cls = `mat-pill${b.soon && b.amt > 0 ? " soon" : ""}${isActive ? " active" : ""}`;
     return `
-    <button type="button" class="${cls}" data-days="${b.maxDays}" aria-pressed="${isActive}" title="点击筛选 ${b.maxDays} 日内到期仓位">
+    <button type="button" class="${cls}" data-mat="${b.key}" aria-pressed="${isActive}" title="点击筛选 ${esc(maturityFilterLabel(b.key))}仓位">
       <div class="mat-lab">${esc(b.lab)}</div>
       <div class="mat-amt">${esc(maskAmt(b.amt, 0))}</div>
       <div class="mat-sub">${b.count} 笔 · ${b.pct.toFixed(0)}%</div>
@@ -833,14 +853,14 @@ function renderPositionCard(d, unit) {
 
   const now = Date.now();
   const activeItems = posMatFilter != null
-    ? items.filter(p => p.expires_ms && (Number(p.expires_ms) - now) / 86400000 <= posMatFilter)
+    ? items.filter(p => matchesMaturityFilter(maturityDaysLeft(p, now), posMatFilter))
     : items;
   const activeTotal = activeItems.reduce((s, p) => s + (Number(p.amount) || 0), 0);
 
   if (filterEl) {
     if (posMatFilter != null) {
       filterEl.hidden = false;
-      filterEl.innerHTML = `<span>已筛选：${posMatFilter} 日内到期（${activeItems.length} 笔 · ${esc(maskAmt(activeTotal, 2))} ${esc(unit)}）</span><button type="button" class="pos-filter-clear">清除筛选</button>`;
+      filterEl.innerHTML = `<span>已筛选：${esc(maturityFilterLabel(posMatFilter))}（${activeItems.length} 笔 · ${esc(maskAmt(activeTotal, 2))} ${esc(unit)}）</span><button type="button" class="pos-filter-clear">清除筛选</button>`;
     } else {
       filterEl.hidden = true;
       filterEl.innerHTML = "";
@@ -926,7 +946,7 @@ function renderPositionCard(d, unit) {
       <td><div class="pos-exp${expCls}">${esc(expLabel)}</div><div class="pos-sub">${esc(periods)}</div></td>
       <td class="pos-share-cell"><div class="pos-share-val">${share.toFixed(1)}%</div><div class="sharebar"><i style="width:${Math.max(0, Math.min(100, share)).toFixed(1)}%"></i></div></td>
     </tr>${detailHtml}`;
-  }).join("") : `<tr><td class="pos-empty" colspan="6">${posMatFilter != null ? `近 ${posMatFilter} 日内暂无到期仓位` : "当前无在贷"}</td></tr>`;
+  }).join("") : `<tr><td class="pos-empty" colspan="6">${posMatFilter != null ? (posMatFilter === "gt30" ? "暂无 30 日以上到期仓位" : `近 ${posMatFilter} 日内暂无到期仓位`) : "当前无在贷"}</td></tr>`;
 
   set("posTable", head + `<tbody>${body}</tbody>`);
   set("posFootLabel", posMatFilter != null ? `筛选合计（${activeItems.length} 笔）` : "在贷合计");
