@@ -557,6 +557,7 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
     # 模式 A 的 P3 自动补扫:P2 卖盘满 250 档被截断、且 P2 上没找到目标墙时,改用更粗的 P3 再扫一次。
     # 模式 B 深度参考价始终用 P2。
     wall_book = book_raw
+    wall_from_p3 = False
     if book_raw is not None and wall is None:
         p2_asks = sum(1 for r in book_raw if isinstance(r, (list, tuple)) and len(r) > 3
                       and isinstance(r[3], (int, float)) and r[3] > 0)
@@ -572,10 +573,15 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
                 if scan_p3["target_rate"] is not None:
                     scan, wall_book = scan_p3, book_p3
                     wall = (scan["target_rate"], scan)
+                    wall_from_p3 = True
                     log(f"{currency}: 大墙检测:P3 补扫找到目标墙桶 {scan['target_rate']:.3f}%/日")
                 else:
                     log(f"{currency}: 大墙检测:P3 补扫仍未找到目标墙({scan_p3['reason']})")
-    wall_rate_a = wall_front_rate(wall[0], cfg) if wall is not None else None
+    wall_rate_a = wall_front_rate(wall[0], cfg, from_p3=wall_from_p3) if wall is not None else None
+    if wall is not None and wall_from_p3:
+        log(f"{currency}: 大墙检测:目标墙来自 P3,P3 向上取整补偿 -{wall_bucket_step_pct(cfg):.4f}%/日:"
+            f"P3 目标墙桶 {wall[0]:.4f}% → 墙前 {wall_rate_a:.4f}%/日"
+            f"(P2 路径本应为 {wall_front_rate(wall[0], cfg):.4f}%)")
     normal_floor = float(cfg.get("min_daily_rate_pct", 0.0))
     start_rate_now = mode_b_start_rate(depth_rate, cfg)  # 模式 B 起挂不再被 FRR 拉高
     cfg["preferred_daily_rate_pct"] = start_rate_now

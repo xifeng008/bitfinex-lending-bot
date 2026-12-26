@@ -919,9 +919,15 @@ def wall_hold_timed_out(offer_age_minutes: float, cfg: dict) -> bool:
     return float(offer_age_minutes) + 1e-9 >= limit
 
 
-def wall_front_rate(wall_rate: float, cfg: dict) -> float:
-    """模式 A 挂单价 = max(目标墙利率 - wall_undercut_pct, 绝对保底)。"""
-    return max(float(wall_rate) - wall_undercut_pct(cfg), absolute_floor_pct(cfg))
+def wall_front_rate(wall_rate: float, cfg: dict, from_p3: bool = False) -> float:
+    """模式 A 挂单价 = max(目标墙利率 - wall_undercut_pct, 绝对保底)。
+
+    目标墙来自 P3 补扫时,P3 会把卖盘利率向上取整到 2 位有效数字(0.010%~0.099% 区间即 0.001% 步长),
+    例如真实 0.0395% 的墙在 P3 显示为 0.040%。因此先多减一个 wall_bucket_step_pct(0.001%),
+    即 max(目标墙桶 - 0.001% - 0.0001%, 保底),确保挂在真实墙的整个区间之前。
+    """
+    comp = wall_bucket_step_pct(cfg) if from_p3 else 0.0
+    return max(float(wall_rate) - comp - wall_undercut_pct(cfg), absolute_floor_pct(cfg))
 
 
 def is_wall_front_offer(offer_rate: float, book: list, cfg: dict) -> bool:

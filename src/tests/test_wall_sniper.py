@@ -827,7 +827,8 @@ def test_p2_truncated_without_wall_falls_back_to_p3_and_finds_wall(capsys):
     out = capsys.readouterr().out
     assert "P2 卖盘满 250 档截断且未找到目标墙，自动补扫 P3" in out
     assert "P3 补扫找到目标墙桶 0.028%/日" in out
-    assert _rates(c) == [pytest.approx(0.0279)] * 2
+    assert "P3 向上取整补偿" in out
+    assert _rates(c) == [pytest.approx(0.0269)] * 2  # P3 墙 0.028 → 0.028 - 0.001 - 0.0001
 
 
 def test_p2_truncated_and_p3_without_wall_stays_mode_b(capsys):
@@ -926,3 +927,40 @@ def test_depth_stays_on_p2_when_not_truncated():
     c.book_p3 = [_row(0.0500, 5_000_000)]
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
     assert not any("/P3" in p for p in c.book_paths)
+
+
+# ---------------------------------------------------------------- P3 向上取整补偿
+
+def test_wall_front_p2_vs_p3_rounding_compensation():
+    from lending.pricing import wall_front_rate
+    for cfg in (USD, UST):
+        assert wall_front_rate(0.0400, cfg) == pytest.approx(0.0399)
+        assert wall_front_rate(0.0400, cfg, from_p3=True) == pytest.approx(0.0389)
+        # 保底 0.020
+        assert wall_front_rate(0.0200, cfg, from_p3=True) == pytest.approx(0.0200)
+        assert wall_front_rate(0.0210, cfg, from_p3=True) == pytest.approx(0.0200)
+        assert wall_front_rate(0.0200, cfg) == pytest.approx(0.0200)
+
+
+def test_bot_p2_wall_0040_places_at_00399():
+    book = [_row(0.0400, 5_000_000)]  # P2 巨型墙 0.040%
+    c = FakeClient(book=book, frr=0.00036, available=1000)
+    run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
+    assert not any("/P3" in p for p in c.book_paths)
+    assert _rates(c) == [pytest.approx(0.0399)] * 2
+
+
+def test_bot_p3_wall_0040_places_at_00389(capsys):
+    c = FakeClient(book=_truncated_p2_no_wall(), frr=0.00036, available=1000)
+    c.book_p3 = [_row(0.0400, 5_000_000)]  # 真实 0.0395% 墙在 P3 显示为 0.040%
+    run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
+    out = capsys.readouterr().out
+    assert "P3 向上取整补偿 -0.0010%/日" in out
+    assert _rates(c) == [pytest.approx(0.0389)] * 2
+
+
+def test_bot_p3_wall_front_clamped_to_floor():
+    c = FakeClient(book=_truncated_p2_no_wall(), frr=0.00036, available=1000)
+    c.book_p3 = [_row(0.0200, 5_000_000)]
+    run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
+    assert _rates(c) == [pytest.approx(0.0200)] * 2
