@@ -403,7 +403,7 @@ def test_full_main_position_all_new_funds_go_to_wall_front():
         subs = _submitted(c)
         assert sum(a for a, _, _ in subs) == pytest.approx(available)
         assert all(r == pytest.approx(0.0279) for _, r, _ in subs)
-        assert all(p == 3 for _, _, p in subs)
+        assert all(p == 5 for _, _, p in subs)
 
 
 def test_ust_full_main_position_uses_ust_wall():
@@ -641,7 +641,7 @@ def test_rescan_reanchors_up_when_wall_moves_up_after_15_minutes():
     c = FakeClient(offers=[_offer(1, 0.0279, 16, now, period=3)], book=MOVED_UP, frr=0.00036)
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
     assert c.cancelled == [1]
-    assert _submitted(c) == [(500.0, pytest.approx(0.0299), 3)]
+    assert _submitted(c) == [(500.0, pytest.approx(0.0299), 5)]
 
 
 def test_rescan_reanchors_down_when_wall_moves_down_after_15_minutes():
@@ -731,8 +731,8 @@ def test_dead_wall_memory_cleared_when_mode_a_has_no_target():
 def test_new_period_tiers():
     from lending.pricing import period_for_rate
     assert period_for_rate(0.0259) == 2
-    assert period_for_rate(0.0260) == 3
-    assert period_for_rate(0.0299) == 3
+    assert period_for_rate(0.0260) == 5
+    assert period_for_rate(0.0299) == 5
     assert period_for_rate(0.0300) == 30
     assert period_for_rate(0.0450) == 60
     assert period_for_rate(0.0700) == 120
