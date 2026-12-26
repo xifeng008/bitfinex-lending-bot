@@ -765,7 +765,7 @@ DEFAULT_WALL_VACUUM_MAX_AMOUNT = 20_000.0  # 仅作记录:真空桶 < 20,000,仍
 DEFAULT_WALL_VACUUM_CONSECUTIVE = 3
 DEFAULT_WALL_VACUUM_TARGET_AMOUNT = 100_000.0  # 旧真空区规则已取消,不再使用
 DEFAULT_WALL_TARGET_MIN_AMOUNT = 50_000.0  # 第二阶段目标墙所在桶本身金额须 >= 此值
-DEFAULT_WALL_STAGE2_MAX_RATE_PCT = 0.045  # 第二阶段最多扫到 0.045%(含)
+DEFAULT_WALL_STAGE2_MAX_RATE_PCT = 0.045  # 模式 A 上限 0.045%(含):第一阶段基础墙高于此值即放弃模式 A;第二阶段最多扫到此值
 WALL_RATE_TOL_PCT = 1e-6  # 判断挂单是否正好在墙前时的浮点容忍(日利率%)
 
 
@@ -852,6 +852,12 @@ def mode_a_scan(book: list, cfg: dict) -> dict:
         return res
     res["base_bucket"], res["base_amount"], res["base_rate"] = base, buckets[base], wall_bucket_rate(base, step)
     floor_bucket = wall_bucket_key(absolute_floor_pct(cfg), step)
+    cap_bucket = wall_bucket_key(_cfg_float(cfg, "wall_stage2_max_rate_pct", DEFAULT_WALL_STAGE2_MAX_RATE_PCT), step)
+    res["cap_bucket"] = cap_bucket
+    # 第一阶段也受 0.045% 上限约束:最近的基础墙 > 0.045% 时(无论是否 >= 1.5M 巨型墙),放弃模式 A,走模式 B。
+    if base > cap_bucket:
+        res["reason"] = f"第一阶段基础墙 {wall_bucket_rate(base, step):.3f}% 高于 0.045% 上限,放弃模式 A"
+        return res
     # 巨型墙直接插队:基础墙 >= 保底且金额 >= wall_direct_front_min_amount 时,基础墙本身就是目标墙,不进入第二阶段。
     # 基础墙低于保底时仍跳过,从保底桶进入第二阶段。
     direct_need = _cfg_float(cfg, "wall_direct_front_min_amount", DEFAULT_WALL_DIRECT_FRONT_MIN_AMOUNT)
@@ -865,7 +871,6 @@ def mode_a_scan(book: list, cfg: dict) -> dict:
     if max_bucket < start:
         res["reason"] = "第二阶段起点已超过订单簿最高桶"
         return res
-    cap_bucket = wall_bucket_key(_cfg_float(cfg, "wall_stage2_max_rate_pct", DEFAULT_WALL_STAGE2_MAX_RATE_PCT), step)
     target_min = _cfg_float(cfg, "wall_target_min_amount", DEFAULT_WALL_TARGET_MIN_AMOUNT)
     res["cap_bucket"] = cap_bucket
     if start > cap_bucket:

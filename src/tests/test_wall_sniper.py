@@ -1154,3 +1154,32 @@ def test_1755_dead_wall_step_down_floor_still_0020():
     assert dead_wall_step_target(0.0240, 31, USD) == pytest.approx(0.0232)
     assert dead_wall_step_target(0.0205, 31, USD) == pytest.approx(0.0200)
     assert dead_wall_step_target(0.0200, 31, USD) == pytest.approx(0.0200)
+
+
+# ---------------------------------------------------------------- 第一阶段 0.045% 上限
+
+def test_stage1_base_wall_above_0045_falls_back_to_mode_b():
+    for cfg, base_amt in ((UST, 500_000), (USD, 900_000)):
+        # 普通基础墙(< 1.5M)在 0.046 → 放弃模式 A
+        s = mode_a_scan([_row(0.0460, base_amt), _row(0.0500, 900_000)], cfg)
+        assert s["target_rate"] is None and s["path"] is None
+        assert "高于 0.045%" in s["reason"]
+        # 巨型墙 >= 1.5M 在 0.062 → 不直接插队,放弃模式 A
+        s = mode_a_scan([_row(0.0300, 10_000), _row(0.0620, 23_500_000)], cfg)
+        assert s["target_rate"] is None and s["path"] is None
+        assert s["base_rate"] == pytest.approx(0.062)
+        # 0.045 本身仍可用:巨型墙直接插队
+        s = mode_a_scan([_row(0.0450, 1_500_000)], cfg)
+        assert s["path"] == "direct" and s["target_rate"] == pytest.approx(0.045)
+        # 0.045 普通基础墙仍进入第二阶段;起点 0.046 超过上限 → 无目标
+        s = mode_a_scan([_row(0.0450, base_amt)], cfg)
+        assert s["base_rate"] == pytest.approx(0.045) and s["target_rate"] is None
+        assert "高于 0.045%" not in s["reason"]
+
+
+def test_stage1_direct_front_run_at_or_below_0045_still_works():
+    for cfg in (UST, USD):
+        s = mode_a_scan([_row(0.0390, 90_000_000)], cfg)
+        assert s["path"] == "direct" and s["target_rate"] == pytest.approx(0.039)
+        s = mode_a_scan([_row(0.0440, 2_000_000)], cfg)
+        assert s["path"] == "direct" and s["target_rate"] == pytest.approx(0.044)
