@@ -443,14 +443,14 @@ def test_frr_cap_default_when_field_missing():
 
 
 def test_bot_new_funds_respect_frr_cap():
-    low_book = [_row(0.00030, 2_000_000)]  # 深度价 0.030
+    low_book = [_row(0.00030, 1_400_000)]  # 深度价 0.030;不足 150 万,不触发模式 A 大墙
     for ccy, cfg in (("USD", USD), ("UST", UST)):
         c = FakeClient(book=low_book, frr=0.000596, available=500)
         run_currency(c, ccy, dict(cfg), dry_run=False, verbose=False)
         assert _rates(c) == [pytest.approx(0.045)]
         assert _periods(c) == [60]
 
-    high_book = [_row(0.00055, 2_000_000)]  # 深度价 0.055 > 0.045
+    high_book = [_row(0.00055, 1_400_000)]  # 深度价 0.055 > 0.045;不足 150 万,不触发模式 A
     for ccy, cfg in (("USD", USD), ("UST", UST)):
         c = FakeClient(book=high_book, frr=0.000596, available=500)
         run_currency(c, ccy, dict(cfg), dry_run=False, verbose=False)

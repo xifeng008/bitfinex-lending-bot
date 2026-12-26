@@ -751,3 +751,118 @@ def should_recall_unused_loan(used: bool, loan_rate_pct: float, depth_rate: floa
         return False
     return float(depth_rate) + 1e-12 >= float(loan_rate_pct) + float(spread_pct)
 
+
+# ----------------------------------------------------------------------------
+# 2026-12-26 策略:95% 主仓 + 5% 狙击仓;模式 A 大墙插队(单一利率档 > 150 万,挂 墙利率 - 0.0001%)
+# ----------------------------------------------------------------------------
+DEFAULT_WALL_THRESHOLD_AMOUNT = 1_500_000.0
+DEFAULT_WALL_UNDERCUT_PCT = 0.0001
+DEFAULT_SNIPER_PCT = 0.05
+WALL_RATE_TOL_PCT = 1e-6  # 判断挂单是否正好在墙前时的浮点容忍(日利率%)
+
+
+def _cfg_float(cfg: dict, key: str, default: float) -> float:
+    raw = cfg.get(key, default)
+    if raw in (None, ""):
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return value
+
+
+def wall_threshold_amount(cfg: dict) -> float:
+    """单一利率档大墙门槛(默认 1,500,000)。<=0 表示关闭模式 A。"""
+    return _cfg_float(cfg, "wall_threshold_amount", DEFAULT_WALL_THRESHOLD_AMOUNT)
+
+
+def wall_undercut_pct(cfg: dict) -> float:
+    return max(0.0, _cfg_float(cfg, "wall_undercut_pct", DEFAULT_WALL_UNDERCUT_PCT))
+
+
+def sniper_pct(cfg: dict) -> float:
+    return max(0.0, min(1.0, _cfg_float(cfg, "sniper_pct", DEFAULT_SNIPER_PCT)))
+
+
+def ask_amount_by_rate(book: list) -> dict[float, float]:
+    """卖盘按「完全相同的利率」汇总金额:{日利率% 四舍五入到 8 位: 金额}。
+
+    同一利率可能因天期不同出现在多行,这些行相加;不同利率之间绝不累加。只计 AMOUNT > 0。
+    """
+    out: dict[float, float] = {}
+    for rate, amount in lender_ask_levels(book):
+        key = round(rate, 8)
+        out[key] = out.get(key, 0.0) + amount
+    return out
+
+
+def ask_walls(book: list, threshold: float) -> list[tuple[float, float]]:
+    """单一利率档金额 > threshold 的大墙,按利率从低到高(离盘口最近在前)。"""
+    if threshold <= 0:
+        return []
+    return sorted((r, a) for r, a in ask_amount_by_rate(book).items() if a > threshold + 1e-9)
+
+
+def nearest_ask_wall(book: list, cfg: dict) -> tuple[float, float] | None:
+    """离盘口最近(利率最低)的单一利率大墙 (日利率%, 金额);没有则 None。不做保底过滤。"""
+    walls = ask_walls(book, wall_threshold_amount(cfg))
+    return walls[0] if walls else None
+
+
+def qualifying_wall(book: list, cfg: dict) -> tuple[float, float] | None:
+    """可触发模式 A 的大墙:最近的大墙利率 >= 绝对保底 0.020%。
+
+    最近的大墙低于保底时整体放弃模式 A(即使更高利率处还有别的大墙),返回 None。
+    """
+    wall = nearest_ask_wall(book, cfg)
+    if wall is None:
+        return None
+    if wall[0] < absolute_floor_pct(cfg) - 1e-12:
+        return None
+    return wall
+
+
+def wall_front_rate(wall_rate: float, cfg: dict) -> float:
+    """模式 A 挂单价 = max(墙利率 - wall_undercut_pct, 绝对保底)。"""
+    return max(float(wall_rate) - wall_undercut_pct(cfg), absolute_floor_pct(cfg))
+
+
+def is_wall_front_offer(offer_rate: float, book: list, cfg: dict) -> bool:
+    """这笔挂单是否正守在某堵合格大墙前面(无状态,只看当前订单簿与挂单利率)。
+
+    条件:模式 A 当前有效(最近的大墙 >= 保底),且存在单一利率档 > 门槛、利率 >= 保底的大墙,
+    使 max(墙利率 - 0.0001, 保底) 与挂单利率相差 <= 1e-6。
+    """
+    if qualifying_wall(book, cfg) is None:
+        return False
+    floor = absolute_floor_pct(cfg)
+    cur = float(offer_rate)
+    for rate, _amount in ask_walls(book, wall_threshold_amount(cfg)):
+        if rate < floor - 1e-12:
+            continue
+        if abs(wall_front_rate(rate, cfg) - cur) <= WALL_RATE_TOL_PCT:
+            return True
+    return False
+
+
+def split_sniper_main(available: float, total_capital: float, non_wall_open_amount: float,
+                     cfg: dict) -> tuple[float, float]:
+    """有合格大墙时,把可用资金分成 (狙击仓金额→模式 B, 主仓金额→模式 A)。
+
+    狙击仓额度 = sniper_pct × 该币种总资金(放贷中 + 挂单中 + 可用)。
+    已占用 = 当前未成交且不在墙前的挂单金额(模式 B 挂单)。
+    剩余额度 = max(0, 额度 - 已占用);狙击 = min(可用, 剩余额度)。
+    防零头:狙击部分 < min_offer_size 时不单独挂,全部给主仓;
+            主仓剩余 < min_offer_size 时并入狙击(全部走模式 B),不留挂不出去的零头。
+    """
+    min_size = float(cfg.get("min_offer_size", 150))
+    quota = sniper_pct(cfg) * max(0.0, float(total_capital))
+    remaining = max(0.0, quota - max(0.0, float(non_wall_open_amount)))
+    sniper = min(float(available), remaining)
+    main = float(available) - sniper
+    if sniper + 1e-9 < min_size:
+        return 0.0, float(available)
+    if 1e-9 < main < min_size - 1e-9:
+        return float(available), 0.0
+    return sniper, main

@@ -12,7 +12,9 @@
 
 挂单天期硬性上限 MAX_PERIOD_DAYS(120 天),config 设更大也会被压回来。
 
-2026-12-25 策略:新资金起挂 max(min(FRR, 0.045%), 累计卖盘深度价, 0.020%);既有挂单每 40 分钟
+2026-12-26 策略:95% 主仓 + 5% 狙击仓。主仓在卖盘出现单一利率档 > 150 万的合格大墙(>= 0.020%)时
+走模式 A,挂 墙利率 - 0.0001%,墙在就不降价,墙消失回到模式 B;狙击仓始终走模式 B。
+模式 B:新资金起挂 max(min(FRR, 0.045%), 累计卖盘深度价, 0.020%);既有挂单每 40 分钟
 在仍高于深度价时降 0.0008%/日,降到深度价停住排队,绝不低于 0.020%/日。
 设 DRY_RUN=1 只会印出将执行的动作,不会真的下单/取消。
 """
@@ -67,6 +69,13 @@ from lending.pricing import (
     ask_depth_target,
     depth_step_target,
     dual_anchor_start_rate,
+    is_wall_front_offer,
+    nearest_ask_wall,
+    qualifying_wall,
+    sniper_pct,
+    split_sniper_main,
+    wall_front_rate,
+    wall_threshold_amount,
     should_recall_unused_loan,
     unused_recall_spread,
     destination_rate,
@@ -343,20 +352,78 @@ def submit_offer(client: Bitfinex, symbol: str, amount: float, rate_pct: float, 
 
 
 
+BOOK_LEN = 250  # P0 每侧最多 250 档;用 250 以免 150 万大墙落在 100 档之外
+
+
+def fetch_funding_book(client: Bitfinex, symbol: str) -> list | None:
+    """公开资金订单簿 P0 原始档位。取不到或格式异常时 None。"""
+    try:
+        raw = client.public(f"book/{symbol}/P0?len={BOOK_LEN}")
+    except Exception as exc:  # noqa: BLE001 — 深度取不到时起挂退回 FRR/保底,降价按时间走
+        log(f"{symbol}: 取资金订单簿失败,本轮无深度参考价、不识别大墙 — {exc}")
+        return None
+    if not isinstance(raw, list):
+        log(f"{symbol}: 资金订单簿格式异常({type(raw).__name__}),本轮无深度参考价、不识别大墙")
+        return None
+    return raw
+
+
 def fetch_ask_depth_rate(client: Bitfinex, symbol: str, cfg: dict) -> float | None:
     """公开资金订单簿 P0 的累计卖盘深度参考价(日利率%)。取不到时 None。"""
     target = ask_depth_target(cfg)
     if target <= 0:
         return None
-    try:
-        raw = client.public(f"book/{symbol}/P0?len=100")
-    except Exception as exc:  # noqa: BLE001 — 深度取不到时起挂退回 FRR/保底,降价按时间走
-        log(f"{symbol}: 取资金订单簿失败,本轮无深度参考价 — {exc}")
-        return None
-    if not isinstance(raw, list):
-        log(f"{symbol}: 资金订单簿格式异常({type(raw).__name__}),本轮无深度参考价")
+    raw = fetch_funding_book(client, symbol)
+    if raw is None:
         return None
     return ask_depth_rate_from_book(raw, target)
+
+
+def currency_total_capital(client: Bitfinex, symbol: str, offers_snapshot: list,
+                           available: float) -> float:
+    """该币种总资金 = 放贷中(credits + loans) + 当前挂单中 + 可用。
+
+    挂单中按交易所当前挂单重新读取(本轮降价重挂/并单之后);读取失败时退回本轮开始时的挂单快照。
+    """
+    total = max(0.0, float(available))
+    try:
+        for kind in ("credits", "loans"):
+            for pos in client.auth(f"auth/r/funding/{kind}/{symbol}"):
+                total += abs(float(pos[C_AMOUNT] or 0))
+    except Exception as exc:  # noqa: BLE001
+        log(f"{symbol}: 读取放贷仓位失败,狙击仓额度只按挂单与可用估算 — {exc}")
+    live = offers_snapshot
+    try:
+        got = client.auth(f"auth/r/funding/offers/{symbol}")
+        if isinstance(got, list):
+            live = got
+    except Exception:  # noqa: BLE001
+        pass
+    for o in live or []:
+        try:
+            total += abs(float(o[O_AMOUNT] or 0))
+        except (TypeError, ValueError, IndexError):
+            continue
+    return total
+
+
+def live_offers_or_snapshot(client: Bitfinex, symbol: str, offers: list, repriced: set,
+                            dry_run: bool) -> list:
+    """本轮调整之后仍在簿上的挂单。dry_run 时用开始时快照去掉已撤单的。"""
+    if dry_run:
+        return [o for o in offers if int(o[O_ID]) not in repriced]
+    try:
+        live = client.auth(f"auth/r/funding/offers/{symbol}")
+        return live if isinstance(live, list) else []
+    except Exception:  # noqa: BLE001
+        return [o for o in offers if int(o[O_ID]) not in repriced]
+
+
+def amount_s(offer: list) -> str:
+    try:
+        return f"{abs(float(offer[O_AMOUNT])):.2f}"
+    except (TypeError, ValueError, IndexError):
+        return "?"
 
 
 def close_unused_loans_below_floor(client: Bitfinex, symbol: str, currency: str,
@@ -455,7 +522,13 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
     # 起挂价 = max(min(FRR, frr_cap_pct 0.045%), 累计卖盘深度价, 绝对保底 0.020%)。
     cfg = dict(cfg)
     frr_pct = funding_frr_daily_pct(client, symbol)
-    depth_rate = fetch_ask_depth_rate(client, symbol, cfg)
+    book_raw = fetch_funding_book(client, symbol)
+    depth_rate = (ask_depth_rate_from_book(book_raw, ask_depth_target(cfg))
+                  if book_raw is not None and ask_depth_target(cfg) > 0 else None)
+    # 模式 A:最近(利率最低)的单一利率大墙 > wall_threshold_amount;低于保底则整体放弃模式 A。
+    nearest_wall = nearest_ask_wall(book_raw, cfg) if book_raw is not None else None
+    wall = qualifying_wall(book_raw, cfg) if book_raw is not None else None
+    wall_rate_a = wall_front_rate(wall[0], cfg) if wall is not None else None
     normal_floor = float(cfg.get("min_daily_rate_pct", 0.0))
     start_rate_now = dual_anchor_start_rate(depth_rate, frr_pct, cfg)
     cfg["preferred_daily_rate_pct"] = start_rate_now
@@ -464,6 +537,17 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
     log(f"{currency}: 深度参考价(卖盘累计 {ask_depth_target(cfg):,.0f}) {depth_s},"
         f"牌价 FRR {frr_s},本轮起始挂价 {start_rate_now:.6f}%/日"
         f" (APR {start_rate_now * 365:.2f}%),保底 {normal_floor:.4f}%/日")
+    thr = wall_threshold_amount(cfg)
+    if book_raw is None:
+        log(f"{currency}: 大墙检测:订单簿不可用,本轮全部按模式 B")
+    elif wall is not None:
+        log(f"{currency}: 大墙检测:最近单一利率 > {thr:,.0f} 的大墙 {wall[0]:.6f}%/日"
+            f"(金额 {wall[1]:,.0f}) → 模式 A 生效,主仓挂墙前 {wall_rate_a:.6f}%/日,不降价;狙击仓按模式 B")
+    elif nearest_wall is not None:
+        log(f"{currency}: 大墙检测:最近单一利率 > {thr:,.0f} 的大墙 {nearest_wall[0]:.6f}%/日"
+            f"(金额 {nearest_wall[1]:,.0f}) 低于保底 → 放弃模式 A,全部按模式 B")
+    else:
+        log(f"{currency}: 大墙检测:无单一利率档 > {thr:,.0f} 的大墙 → 全部按模式 B")
 
     # 已撮合贷款一律不动:已使用 credits 与未使用 loans 都不收回(recall_unused_loans 默认 false)。
     close_unused_loans_below_floor(client, symbol, currency, cfg, dry_run, depth_rate=depth_rate)
@@ -558,6 +642,12 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
         # 在「当前利率」上挂了多久。降价重挂后出生时间重置为当下,每档至少间隔
         # rate_step_minutes;零头并单继承原出生时间;进程重启后用交易所创建时间播种。
         step_age_min = (now_ms - born) / 60_000
+        # 模式 A 墙前挂单:所守的大墙仍在(且模式 A 仍有效)时不降价。
+        # 无状态判断:只看当前订单簿与挂单利率,长跑重启后同样成立。
+        if book_raw is not None and is_wall_front_offer(rate_now, book_raw, cfg):
+            if verbose:
+                log(f"{currency}: 挂单 #{oid} {amount_s(offer)} @ {rate_now:.4f}%/日 守在大墙前(模式 A),大墙仍在,不降价")
+            continue
         target = depth_step_target(rate_now, step_age_min, depth_rate, cfg)
         # 天期只由挂单利率决定,旧的「改挂短/长天期市场」不再单独触发撤单重挂,
         # 否则会在利率不变时反复撤单并把 40 分钟降价计时清零。
@@ -681,10 +771,42 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
     #    刚做完零头并单时,第一笔继承被撤单的出生时间与定价市场,递减定价才不会重来。
     # 若本轮没有算到清算价(成交失败),新单仍按用户下限挂,不用订单簿最优价。
     plan_clearing = clearing_by_market or {REFERENCE_PERIOD_DAYS: None}
-    plan = plan_new_offers(available, bands or {REFERENCE_PERIOD_DAYS: [dest]}, spike, cfg,
-                           clearing_by_market=plan_clearing)
+    # 95% 主仓 / 5% 狙击仓:有合格大墙时,狙击仓剩余额度内的新资金走模式 B,其余走模式 A 墙前;
+    # 没有合格大墙时全部走模式 B。
+    portions: list[tuple[float, str, float | None]] = []  # (金额, 模式标签, 固定利率或 None=模式 B)
+    if wall is not None and book_raw is not None:
+        live_after = live_offers_or_snapshot(client, symbol, offers, repriced, dry_run)
+        non_wall_open = 0.0
+        for o in live_after:
+            try:
+                if not is_wall_front_offer(float(o[O_RATE]) * 100, book_raw, cfg):
+                    non_wall_open += abs(float(o[O_AMOUNT] or 0))
+            except (TypeError, ValueError, IndexError):
+                continue
+        total_capital = currency_total_capital(client, symbol, live_after, available)
+        sniper_amt, main_amt = split_sniper_main(available, total_capital, non_wall_open, cfg)
+        quota = sniper_pct(cfg) * total_capital
+        log(f"{currency}: 大墙模式分配:总资金 {total_capital:,.2f},狙击仓额度 {quota:,.2f},"
+            f"非墙前挂单已占 {non_wall_open:,.2f};本轮可用 {available:.2f} → "
+            f"狙击仓(模式 B) {sniper_amt:.2f},主仓(模式 A 墙前) {main_amt:.2f}")
+        if sniper_amt > 0:
+            portions.append((sniper_amt, "狙击仓·模式 B", None))
+        if main_amt > 0:
+            portions.append((main_amt, "主仓·模式 A 墙前", wall_rate_a))
+    else:
+        portions.append((available, "模式 B", None))
+
+    plan: list[tuple[float, float, int, int, str]] = []
+    for part_amount, label, fixed_rate in portions:
+        for amount, rate_pct, period, market in plan_new_offers(
+                part_amount, bands or {REFERENCE_PERIOD_DAYS: [dest]}, spike, cfg,
+                clearing_by_market=plan_clearing):
+            if fixed_rate is not None:
+                rate_pct = float(fixed_rate)
+                period = pick_period(rate_pct, market, spike, cfg)
+            plan.append((amount, rate_pct, period, market, label))
     log(f"{currency}: 可挂出资金 {available:.2f},拆成 {len(plan)} 笔")
-    for i, (amount, rate_pct, period, market) in enumerate(plan):
+    for i, (amount, rate_pct, period, market, label) in enumerate(plan):
         born = inherit_born if i == 0 and inherit_born is not None else None
         mkt = inherit_market if born is not None and inherit_market else market
         start = inherit_start if i == 0 and inherit_start is not None else rate_pct
@@ -698,7 +820,7 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
             if start is None:
                 start = rate_pct
         log(f"{currency}: 挂单 {amount:.2f} @ {rate_pct:.4f}%/日 (APR {rate_pct * 365:.1f}%),"
-            f"{period} 天(依 {mkt} 天期市场定价)"
+            f"{period} 天(依 {mkt} 天期市场定价)[{label}]"
             + ("(继承并单前年龄与利率)" if born is not None else ""))
         submit_offer(client, symbol, amount, rate_pct, period, dry_run,
                      born_ms=born, market=mkt, start_rate=start, idle_ms=idle,
