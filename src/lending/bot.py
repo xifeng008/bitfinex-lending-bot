@@ -361,10 +361,10 @@ def submit_offer(client: Bitfinex, symbol: str, amount: float, rate_pct: float, 
 BOOK_LEN = 250  # P2 每侧最多 250 档;用 250 以免大墙落在 100 档之外
 
 
-def fetch_funding_book(client: Bitfinex, symbol: str) -> list | None:
-    """公开资金订单簿 P2(精度 0.0001%) 原始档位。取不到或格式异常时 None。"""
+def fetch_funding_book(client: Bitfinex, symbol: str, precision: str = "P2") -> list | None:
+    """公开资金订单簿原始档位(默认 P2,精度 0.0001%;模式 A 补扫时传 P3)。取不到或格式异常时 None。"""
     try:
-        raw = client.public(f"book/{symbol}/P2?len={BOOK_LEN}")
+        raw = client.public(f"book/{symbol}/{precision}?len={BOOK_LEN}")
     except Exception as exc:  # noqa: BLE001 — 深度取不到时起挂退回 FRR/保底,降价按时间走
         log(f"{symbol}: 取资金订单簿失败,本轮无深度参考价、不识别大墙 — {exc}")
         return None
@@ -534,6 +534,25 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
     # 模式 A(升级版):0.001% 分桶 → 第一阶段找最近基础墙 → 第二阶段向上累计/真空区找目标墙。
     scan = mode_a_scan(book_raw, cfg) if book_raw is not None else None
     wall = (scan["target_rate"], scan) if scan is not None and scan["target_rate"] is not None else None
+    # 模式 A 的 P3 自动补扫:P2 卖盘满 250 档被截断、且 P2 上没找到目标墙时,改用更粗的 P3 再扫一次。
+    # 模式 B 深度参考价始终用 P2。
+    wall_book = book_raw
+    if book_raw is not None and wall is None:
+        p2_asks = sum(1 for r in book_raw if isinstance(r, (list, tuple)) and len(r) > 3
+                      and isinstance(r[3], (int, float)) and r[3] > 0)
+        if p2_asks >= BOOK_LEN:
+            log(f"{currency}: 大墙检测:P2 卖盘满 {BOOK_LEN} 档截断且未找到目标墙，自动补扫 P3...")
+            book_p3 = fetch_funding_book(client, symbol, precision="P3")
+            if book_p3 is None:
+                log(f"{currency}: 大墙检测:P3 订单簿取不到,本轮沿用 P2 结果")
+            else:
+                scan_p3 = mode_a_scan(book_p3, cfg)
+                if scan_p3["target_rate"] is not None:
+                    scan, wall_book = scan_p3, book_p3
+                    wall = (scan["target_rate"], scan)
+                    log(f"{currency}: 大墙检测:P3 补扫找到目标墙桶 {scan['target_rate']:.3f}%/日")
+                else:
+                    log(f"{currency}: 大墙检测:P3 补扫仍未找到目标墙({scan_p3['reason']})")
     wall_rate_a = wall_front_rate(wall[0], cfg) if wall is not None else None
     normal_floor = float(cfg.get("min_daily_rate_pct", 0.0))
     start_rate_now = dual_anchor_start_rate(depth_rate, frr_pct, cfg)

@@ -897,7 +897,7 @@ def mode_a_target(book: list, cfg: dict) -> tuple[float, dict] | None:
 
 
 DEFAULT_WALL_HOLD_MAX_MINUTES = 60.0  # 模式 A 墙前挂单最长守候时间(分钟),超时释放回模式 B
-DEFAULT_WALL_RESCAN_MINUTES = 15.0  # 模式 A 每隔多少分钟按最新盘口重新对齐已有挂单
+DEFAULT_WALL_RESCAN_MINUTES = 10.0  # 模式 A 每隔多少分钟按最新盘口重新对齐已有挂单
 
 
 def wall_hold_max_minutes(cfg: dict) -> float:
@@ -906,7 +906,7 @@ def wall_hold_max_minutes(cfg: dict) -> float:
 
 
 def wall_rescan_minutes(cfg: dict) -> float:
-    """模式 A 重新扫盘并对齐已有挂单的间隔(分钟)。缺失或无效时默认 15;<= 0 表示不对齐。"""
+    """模式 A 重新扫盘并对齐已有挂单的间隔(分钟)。缺失或无效时默认 10;<= 0 表示不对齐。"""
     raw = _cfg_float(cfg, "wall_rescan_minutes", DEFAULT_WALL_RESCAN_MINUTES)
     return raw
 

@@ -130,7 +130,7 @@ def test_offer_aged_over_2h_steps_down_regardless_of_bands_mode(mode):
 @pytest.mark.parametrize("mode", ["cached", "none"])
 def test_offer_under_2h_is_left_alone_when_not_fresh(mode):
     now_ms = time.time() * 1000
-    client = _prepare(mode, [_offer(1, 0.0359751, 30, now_ms)])
+    client = _prepare(mode, [_offer(1, 0.0359751, 29, now_ms)])
     _run(client)
     assert client.cancelled == []
     assert client.submitted == []
@@ -201,7 +201,7 @@ def test_new_funds_still_start_at_frr_when_not_fresh(mode):
 def test_short_period_offer_at_floor_not_churned_by_cached_band(mode):
     """4 天期、已在深度价下方的单:缓存里有 30 天带也不能触发改挂回长天期。"""
     now_ms = time.time() * 1000
-    client = _prepare(mode, [_offer(1, 0.026, 30, now_ms, period=4)])
+    client = _prepare(mode, [_offer(1, 0.026, 29, now_ms, period=4)])
     _run(client)
     assert client.cancelled == []
     assert client.submitted == []

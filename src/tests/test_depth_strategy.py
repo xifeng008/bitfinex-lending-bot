@@ -80,7 +80,7 @@ def test_depth_none_when_empty_or_only_borrower_bids():
 
 
 def test_depth_targets_differ_by_currency():
-    assert USD["ask_depth_target"] == 500000
+    assert USD["ask_depth_target"] == 700000
     assert UST["ask_depth_target"] == 100000
     # 同一本书:USD 门槛 50 万会走到更高档
     book = [_row(0.00020, 80000), _row(0.00024, 100000), _row(0.00028, 700000)]
@@ -89,7 +89,7 @@ def test_depth_targets_differ_by_currency():
     for c in (USD, UST):
         assert c["frr_cap_pct"] == 0.045
         assert c["rate_step_pct"] == 0.0008
-        assert c["rate_step_minutes"] == 40
+        assert c["rate_step_minutes"] == 30
 
 
 # ---------------------------------------------------------------- start rate
@@ -109,12 +109,12 @@ def test_dual_anchor_start_rate(depth, frr, want):
 
 # ---------------------------------------------------------------- step down
 
-def test_no_step_before_40_minutes():
-    assert depth_step_target(0.036, 39.9, 0.030, USD) == pytest.approx(0.036)
+def test_no_step_before_30_minutes():
+    assert depth_step_target(0.036, 29.9, 0.030, USD) == pytest.approx(0.036)
 
 
-def test_step_down_0008_after_40_minutes_when_above_depth():
-    assert depth_step_target(0.036, 40, 0.030, USD) == pytest.approx(0.0352)
+def test_step_down_0008_after_30_minutes_when_above_depth():
+    assert depth_step_target(0.036, 30, 0.030, USD) == pytest.approx(0.0352)
 
 
 def test_step_stops_at_depth_rate():
@@ -342,9 +342,9 @@ def test_bot_steps_even_without_fresh_30d_trades_and_when_book_fails():
     assert _periods(c2) == [2]
 
 
-def test_bot_does_not_step_before_40_minutes():
+def test_bot_does_not_step_before_30_minutes():
     now = time.time() * 1000
-    c = FakeClient(offers=[_offer(1, 0.0400, 30, now)], book=DEPTH_BOOK_USD)
+    c = FakeClient(offers=[_offer(1, 0.0400, 29, now)], book=DEPTH_BOOK_USD)
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
     assert c.cancelled == []
 
