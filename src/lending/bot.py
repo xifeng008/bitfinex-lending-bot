@@ -688,7 +688,7 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
         # 在「当前利率」上挂了多久。降价重挂后出生时间重置为当下,每档至少间隔
         # rate_step_minutes;零头并单继承原出生时间;进程重启后用交易所创建时间播种。
         step_age_min = (now_ms - born) / 60_000
-        # 模式 A:墙前挂单守候 / 60 分钟死墙超时 / 每 15 分钟按最新目标墙重新对齐。
+        # 模式 A:墙前挂单守候 / 120 分钟死墙超时 / 每 10 分钟按最新目标墙重新对齐。
         # 年龄按交易所挂单创建时间计算,长跑重启后同样成立。
         wall_age_min = max(0.0, (now_ms - created_ms) / 60_000)
         mode_a_retarget = False

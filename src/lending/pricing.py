@@ -896,7 +896,7 @@ def mode_a_target(book: list, cfg: dict) -> tuple[float, dict] | None:
     return res["target_rate"], res
 
 
-DEFAULT_WALL_HOLD_MAX_MINUTES = 60.0  # 模式 A 墙前挂单最长守候时间(分钟),超时释放回模式 B
+DEFAULT_WALL_HOLD_MAX_MINUTES = 120.0  # 模式 A 墙前挂单最长守候时间(分钟),超时释放回模式 B
 DEFAULT_WALL_RESCAN_MINUTES = 10.0  # 模式 A 每隔多少分钟按最新盘口重新对齐已有挂单
 
 

@@ -519,17 +519,17 @@ def test_loans_and_credits_never_touched_with_wall():
 # ---------------------------------------------------------------- 2h timeout fuse
 
 def test_config_wall_hold_max_minutes_default_and_value():
-    assert USD["wall_hold_max_minutes"] == 60 and UST["wall_hold_max_minutes"] == 60
-    assert wall_hold_max_minutes({}) == 60
-    assert wall_hold_timed_out(59.9, USD) is False
-    assert wall_hold_timed_out(60, USD) is True
+    assert USD["wall_hold_max_minutes"] == 120 and UST["wall_hold_max_minutes"] == 120
+    assert wall_hold_max_minutes({}) == 120
+    assert wall_hold_timed_out(119.9, USD) is False
+    assert wall_hold_timed_out(120, USD) is True
     assert USD["wall_rescan_minutes"] == 10 and UST["wall_rescan_minutes"] == 10
     assert wall_hold_timed_out(10_000, {"wall_hold_max_minutes": 0}) is False
 
 
 def test_mode_a_offer_under_120_minutes_held_while_wall_persists():
     now = time.time() * 1000
-    for age in (30, 59):
+    for age in (30, 119):
         c = FakeClient(offers=[_offer(1, 0.0279, age, now, period=4)], book=USD_THICK, frr=0.00036)
         run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
         assert c.cancelled == [] and c.submitted == []
@@ -619,7 +619,7 @@ def test_timeout_uses_exchange_created_time_after_restart():
     assert c.cancelled == [9]
 
 
-# ---------------------------------------------------------------- 15 分钟重新对齐 + 60 分钟死墙超时
+# ---------------------------------------------------------------- 15 分钟重新对齐 + 120 分钟死墙超时
 
 MOVED_UP = [
     _row(0.0250, 2_000_000),
@@ -665,7 +665,7 @@ def test_offer_under_10_minutes_not_churned_when_wall_shifts():
 
 def test_same_wall_under_60_minutes_holds_queue_position():
     now = time.time() * 1000
-    for age in (16, 45, 59):
+    for age in (16, 45, 119):
         for t in (OFFER_BORN, OFFER_START_RATE):
             t.clear()
         c = FakeClient(offers=[_offer(1, 0.0279, age, now, period=3)], book=USD_THICK, frr=0.00036)
@@ -675,7 +675,7 @@ def test_same_wall_under_60_minutes_holds_queue_position():
 
 def test_dead_wall_timeout_at_60_then_no_bounce_back_after_15_minutes():
     now = time.time() * 1000
-    c = FakeClient(offers=[_offer(1, 0.0279, 60, now, period=3)], book=USD_THICK, frr=0.00036)
+    c = FakeClient(offers=[_offer(1, 0.0279, 120, now, period=3)], book=USD_THICK, frr=0.00036)
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
     assert c.cancelled == [1]
     assert _rates(c) == [pytest.approx(0.0271)]
@@ -703,7 +703,7 @@ def test_dead_wall_timeout_at_60_then_no_bounce_back_after_15_minutes():
 
 def test_after_dead_wall_moves_offers_reanchor_to_new_wall():
     now = time.time() * 1000
-    c = FakeClient(offers=[_offer(1, 0.0279, 61, now, period=3)], book=USD_THICK, frr=0.00036)
+    c = FakeClient(offers=[_offer(1, 0.0279, 121, now, period=3)], book=USD_THICK, frr=0.00036)
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
     assert _rates(c) == [pytest.approx(0.0271)]
     new_id = c.offers[0][0]
@@ -866,7 +866,7 @@ def test_new_defaults_rescan_step_and_usd_depth():
     assert USD["rate_step_minutes"] == 30 and UST["rate_step_minutes"] == 30
     assert USD["rate_step_pct"] == 0.0008 and UST["rate_step_pct"] == 0.0008
     assert USD["ask_depth_target"] == 700000 and UST["ask_depth_target"] == 100000
-    assert USD["wall_hold_max_minutes"] == 60 and UST["wall_hold_max_minutes"] == 60
+    assert USD["wall_hold_max_minutes"] == 120 and UST["wall_hold_max_minutes"] == 120
     # 10 分钟后即可重新对齐
     now = time.time() * 1000
     c = FakeClient(offers=[_offer(1, 0.0279, 10, now, period=3)], book=MOVED_UP, frr=0.00036)
