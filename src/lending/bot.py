@@ -555,7 +555,10 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
             if scan["start_bucket"] is not None:
                 stage1 += f",第二阶段从 {scan['start_bucket'] * step:.3f}% 起向上扫"
         if wall is not None:
-            if scan["path"] == "vacuum":
+            if scan["path"] == "direct":
+                stage2 = (f"巨型墙直接插队:基础墙金额 {scan['base_amount']:,.0f} "
+                          f">= wall_direct_front_min_amount,直接以基础墙桶 {scan['target_rate']:.3f}%/日 为目标墙,不进入第二阶段")
+            elif scan["path"] == "vacuum":
                 stage2 = (f"第二阶段:真空区(截至桶 {scan['vacuum_at'] * step:.3f}% "
                           f"连续薄桶)→ 跳到桶 {scan['target_rate']:.3f}%/日")
             else:

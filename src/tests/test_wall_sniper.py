@@ -162,8 +162,9 @@ def test_config_has_wall_and_sniper_params():
         assert c["wall_undercut_pct"] == 0.0001
         assert c["recall_unused_loans"] is False
         assert "wall_threshold_amount" not in c
-    assert USD["wall_base_amount"] == 1500000 and USD["wall_confirm_amount"] == 1000000
-    assert UST["wall_base_amount"] == 800000 and UST["wall_confirm_amount"] == 500000
+    assert USD["wall_base_amount"] == 1000000 and USD["wall_confirm_amount"] == 800000
+    assert USD["wall_direct_front_min_amount"] == 4000000 and UST["wall_direct_front_min_amount"] == 4000000
+    assert UST["wall_base_amount"] == 500000 and UST["wall_confirm_amount"] == 400000
 
 
 def test_book_fetch_uses_250_levels():
@@ -220,9 +221,10 @@ def test_stage1_base_wall_thresholds_differ_by_currency():
 
 
 def test_stage1_base_wall_inclusive_threshold():
-    assert mode_a_scan([_row(0.0250, 800_000)], UST)["base_rate"] == pytest.approx(0.025)
-    assert mode_a_scan([_row(0.0250, 799_999)], UST)["base_bucket"] is None
-    assert mode_a_scan([_row(0.0250, 1_500_000)], USD)["base_rate"] == pytest.approx(0.025)
+    assert mode_a_scan([_row(0.0250, 500_000)], UST)["base_rate"] == pytest.approx(0.025)
+    assert mode_a_scan([_row(0.0250, 499_999)], UST)["base_bucket"] is None
+    assert mode_a_scan([_row(0.0250, 1_000_000)], USD)["base_rate"] == pytest.approx(0.025)
+    assert mode_a_scan([_row(0.0250, 999_999)], USD)["base_bucket"] is None
 
 
 def test_no_base_wall_falls_back_to_mode_b():
@@ -241,17 +243,17 @@ def test_base_wall_below_floor_is_skipped_into_stage2_not_mode_b():
         _row(0.0200, 300_000),
         _row(0.0210, 300_000),
         _row(0.0220, 300_000),
-        _row(0.0230, 300_000),  # 累计 1.2M >= 1M → 目标 0.023
+        _row(0.0230, 300_000),  # 累计 0.9M >= 0.8M → 目标 0.022
     ]
     scan = mode_a_scan(book, USD)
     assert scan["base_rate"] == pytest.approx(0.014)
     assert scan["start_bucket"] == 20
-    assert scan["target_rate"] == pytest.approx(0.023) and scan["path"] == "normal"
-    assert wall_front_rate(scan["target_rate"], USD) == pytest.approx(0.0229)
+    assert scan["target_rate"] == pytest.approx(0.022) and scan["path"] == "normal"
+    assert wall_front_rate(scan["target_rate"], USD) == pytest.approx(0.0219)
 
 
 def test_stage2_starts_above_base_and_not_below_floor():
-    book = [_row(0.0260, 2_000_000), _row(0.0265, 5_000_000)]
+    book = [_row(0.0260, 1_500_000), _row(0.0265, 1_500_000)]  # 合计 3M < 4M,不触发巨型墙直接插队
     scan = mode_a_scan(book, USD)
     assert scan["start_bucket"] == 27  # 基础墙桶本身不计入第二阶段累计
     book2 = [_row(0.0180, 2_000_000)]
@@ -282,8 +284,8 @@ def test_stage2_thick_accumulation_usd_and_ust():
     assert usd["cum_at_target"] == pytest.approx(1_050_000)
     ust = mode_a_scan(UST_THICK, UST)
     assert ust["path"] == "normal" and ust["target_rate"] == pytest.approx(0.028)
-    # 同一本书 UST 50 万更早达标
-    assert mode_a_scan(USD_THICK, UST)["target_rate"] == pytest.approx(0.027)
+    # 同一本书 UST 40 万更早达标
+    assert mode_a_scan(USD_THICK, UST)["target_rate"] == pytest.approx(0.026)
     assert wall_front_rate(0.028, USD) == pytest.approx(0.0279)
 
 
@@ -731,3 +733,62 @@ def test_new_period_tiers():
     assert period_for_rate(0.0300) == 30
     assert period_for_rate(0.0450) == 60
     assert period_for_rate(0.0700) == 120
+
+
+# ---------------------------------------------------------------- 新门槛 + 巨型墙直接插队
+
+def test_new_stage_thresholds_ust_and_usd():
+    # UST:基础墙 50 万,第二阶段累计 40 万
+    ust_book = [_row(0.0250, 500_000), _row(0.0260, 150_000), _row(0.0270, 250_000)]
+    scan = mode_a_scan(ust_book, UST)
+    assert scan["base_rate"] == pytest.approx(0.025)
+    assert scan["path"] == "normal" and scan["target_rate"] == pytest.approx(0.027)
+    assert scan["cum_at_target"] == pytest.approx(400_000)
+    # USD:基础墙 100 万,第二阶段累计 80 万
+    usd_book = [_row(0.0250, 1_000_000), _row(0.0260, 300_000), _row(0.0270, 500_000)]
+    scan = mode_a_scan(usd_book, USD)
+    assert scan["base_rate"] == pytest.approx(0.025)
+    assert scan["path"] == "normal" and scan["target_rate"] == pytest.approx(0.027)
+    assert scan["cum_at_target"] == pytest.approx(800_000)
+    # 同样的 USD 书按 UST 门槛会更早:0.026 桶 30 万未到 40 万,0.027 达标
+    assert mode_a_scan([_row(0.0250, 600_000), _row(0.0260, 400_000)], UST)["target_rate"] == pytest.approx(0.026)
+
+
+def test_stage1_mega_wall_above_floor_front_runs_directly():
+    for cfg in (USD, UST):
+        book = [
+            _row(0.0300, 4_000_000),   # 基础墙 >= 4M 且 >= 0.020 → 直接目标墙
+            _row(0.0310, 10_000),
+            _row(0.0320, 10_000),
+            _row(0.0330, 10_000),
+            _row(0.0360, 2_000_000),
+        ]
+        scan = mode_a_scan(book, cfg)
+        assert scan["path"] == "direct"
+        assert scan["target_rate"] == pytest.approx(0.030)
+        assert wall_front_rate(scan["target_rate"], cfg) == pytest.approx(0.0299)
+    # 低于 4M 的基础墙仍进入第二阶段
+    scan = mode_a_scan([_row(0.0300, 3_999_999), _row(0.0310, 900_000)], USD)
+    assert scan["path"] == "normal" and scan["target_rate"] == pytest.approx(0.031)
+
+
+def test_stage1_mega_wall_below_floor_still_skips_into_stage2():
+    book = [
+        _row(0.0140, 6_700_000),   # 巨型但 < 0.020 → 跳过
+        _row(0.0200, 300_000),
+        _row(0.0210, 300_000),
+        _row(0.0220, 300_000),
+    ]
+    scan = mode_a_scan(book, USD)
+    assert scan["base_rate"] == pytest.approx(0.014)
+    assert scan["start_bucket"] == 20
+    assert scan["path"] == "normal" and scan["target_rate"] == pytest.approx(0.022)
+
+
+def test_bot_logs_mega_wall_direct_front_run(capsys):
+    book = [_row(0.0300, 5_000_000), _row(0.0340, 2_000_000)]
+    c = FakeClient(book=book, frr=0.00036, available=1000)
+    run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
+    out = capsys.readouterr().out
+    assert "巨型墙直接插队" in out
+    assert _rates(c) == [pytest.approx(0.0299)] * 2

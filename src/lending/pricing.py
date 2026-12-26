@@ -760,8 +760,9 @@ def should_recall_unused_loan(used: bool, loan_rate_pct: float, depth_rate: floa
 DEFAULT_WALL_UNDERCUT_PCT = 0.0001
 DEFAULT_SNIPER_PCT = 0.0  # 狙击仓已取消:默认 100% 主仓
 DEFAULT_WALL_BUCKET_STEP_PCT = 0.001
-DEFAULT_WALL_BASE_AMOUNT = 1_500_000.0
-DEFAULT_WALL_CONFIRM_AMOUNT = 1_000_000.0
+DEFAULT_WALL_BASE_AMOUNT = 1_000_000.0
+DEFAULT_WALL_CONFIRM_AMOUNT = 800_000.0
+DEFAULT_WALL_DIRECT_FRONT_MIN_AMOUNT = 4_000_000.0  # 第一阶段基础墙 >= 此金额且 >= 保底时,直接以基础墙为目标墙
 DEFAULT_WALL_VACUUM_MAX_AMOUNT = 50_000.0
 DEFAULT_WALL_VACUUM_CONSECUTIVE = 3
 DEFAULT_WALL_VACUUM_TARGET_AMOUNT = 100_000.0
@@ -823,7 +824,7 @@ def mode_a_scan(book: list, cfg: dict) -> dict:
     base_bucket / base_amount:第一阶段找到的最近基础墙(没有则 None)
     start_bucket:第二阶段起点 = max(base_bucket + 1, 保底所在桶)
     target_bucket / target_rate:目标墙(没有则 None)
-    path:"normal"(厚盘累计达标) / "vacuum"(真空区后第一档 >= 真空目标) / None
+    path:"direct"(第一阶段巨型墙直接插队) / "normal"(厚盘累计达标) / "vacuum"(真空区后第一档 >= 真空目标) / None
     vacuum_at:触发真空区的桶(第三根连续薄桶)
     reason:文字说明
     """
@@ -851,6 +852,13 @@ def mode_a_scan(book: list, cfg: dict) -> dict:
         return res
     res["base_bucket"], res["base_amount"], res["base_rate"] = base, buckets[base], wall_bucket_rate(base, step)
     floor_bucket = wall_bucket_key(absolute_floor_pct(cfg), step)
+    # 巨型墙直接插队:基础墙 >= 保底且金额 >= wall_direct_front_min_amount 时,基础墙本身就是目标墙,不进入第二阶段。
+    # 基础墙低于保底时仍跳过,从保底桶进入第二阶段。
+    direct_need = _cfg_float(cfg, "wall_direct_front_min_amount", DEFAULT_WALL_DIRECT_FRONT_MIN_AMOUNT)
+    if direct_need > 0 and base >= floor_bucket and buckets[base] >= direct_need - 1e-9:
+        res.update(target_bucket=base, target_rate=wall_bucket_rate(base, step), path="direct",
+                   cum_at_target=buckets[base], reason="巨型墙直接插队")
+        return res
     start = max(base + 1, floor_bucket)
     res["start_bucket"] = start
     max_bucket = max(buckets)
