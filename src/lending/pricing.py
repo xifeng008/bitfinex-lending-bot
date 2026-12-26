@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+from decimal import Decimal, ROUND_FLOOR
 
 from lending.bfx import MAX_PERIOD_DAYS, MIN_PERIOD_DAYS, REFERENCE_PERIOD_DAYS, PT_AMOUNT, PT_MTS, PT_PERIOD, PT_RATE
 
@@ -753,11 +754,16 @@ def should_recall_unused_loan(used: bool, loan_rate_pct: float, depth_rate: floa
 
 
 # ----------------------------------------------------------------------------
-# 2026-12-26 策略:95% 主仓 + 5% 狙击仓;模式 A 大墙插队(单一利率档 > 150 万,挂 墙利率 - 0.0001%)
+# 2026-12-26 策略:95% 主仓 + 5% 狙击仓;模式 A 大墙插队(升级版:0.001% 分桶,两阶段 + 真空区)
 # ----------------------------------------------------------------------------
-DEFAULT_WALL_THRESHOLD_AMOUNT = 1_500_000.0
 DEFAULT_WALL_UNDERCUT_PCT = 0.0001
 DEFAULT_SNIPER_PCT = 0.05
+DEFAULT_WALL_BUCKET_STEP_PCT = 0.001
+DEFAULT_WALL_BASE_AMOUNT = 1_500_000.0
+DEFAULT_WALL_CONFIRM_AMOUNT = 1_000_000.0
+DEFAULT_WALL_VACUUM_MAX_AMOUNT = 50_000.0
+DEFAULT_WALL_VACUUM_CONSECUTIVE = 3
+DEFAULT_WALL_VACUUM_TARGET_AMOUNT = 100_000.0
 WALL_RATE_TOL_PCT = 1e-6  # 判断挂单是否正好在墙前时的浮点容忍(日利率%)
 
 
@@ -772,11 +778,6 @@ def _cfg_float(cfg: dict, key: str, default: float) -> float:
     return value
 
 
-def wall_threshold_amount(cfg: dict) -> float:
-    """单一利率档大墙门槛(默认 1,500,000)。<=0 表示关闭模式 A。"""
-    return _cfg_float(cfg, "wall_threshold_amount", DEFAULT_WALL_THRESHOLD_AMOUNT)
-
-
 def wall_undercut_pct(cfg: dict) -> float:
     return max(0.0, _cfg_float(cfg, "wall_undercut_pct", DEFAULT_WALL_UNDERCUT_PCT))
 
@@ -785,65 +786,122 @@ def sniper_pct(cfg: dict) -> float:
     return max(0.0, min(1.0, _cfg_float(cfg, "sniper_pct", DEFAULT_SNIPER_PCT)))
 
 
-def ask_amount_by_rate(book: list) -> dict[float, float]:
-    """卖盘按「完全相同的利率」汇总金额:{日利率% 四舍五入到 8 位: 金额}。
+def wall_bucket_step_pct(cfg: dict) -> float:
+    step = _cfg_float(cfg, "wall_bucket_step_pct", DEFAULT_WALL_BUCKET_STEP_PCT)
+    return step if step > 0 else DEFAULT_WALL_BUCKET_STEP_PCT
 
-    同一利率可能因天期不同出现在多行,这些行相加;不同利率之间绝不累加。只计 AMOUNT > 0。
+
+def wall_bucket_key(rate_pct: float, step_pct: float = DEFAULT_WALL_BUCKET_STEP_PCT) -> int:
+    """日利率% 所属的分桶编号 = floor(rate_pct / step)。
+
+    先把日利率% 四舍五入到 8 位小数,消除 0.0003 × 100 = 0.029999999999 这类二进制误差,
+    再用 Decimal 做精确除法与向下取整,所以 0.030% 一定落在桶 30,0.0309% 也在桶 30,0.031% 在桶 31。
     """
-    out: dict[float, float] = {}
+    pct = round(float(rate_pct), 8)
+    q = Decimal(repr(pct)) / Decimal(repr(float(step_pct)))
+    return int(q.to_integral_value(rounding=ROUND_FLOOR))
+
+
+def wall_bucket_rate(bucket: int, step_pct: float = DEFAULT_WALL_BUCKET_STEP_PCT) -> float:
+    """分桶编号对应的日利率%(桶下沿),例如桶 35 → 0.035。"""
+    return float(Decimal(int(bucket)) * Decimal(repr(float(step_pct))))
+
+
+def ask_bucket_amounts(book: list, step_pct: float = DEFAULT_WALL_BUCKET_STEP_PCT) -> dict[int, float]:
+    """卖盘(AMOUNT > 0,所有天期)按 0.001%/日 分桶汇总金额:{桶编号: 金额}。"""
+    out: dict[int, float] = {}
     for rate, amount in lender_ask_levels(book):
-        key = round(rate, 8)
-        out[key] = out.get(key, 0.0) + amount
+        k = wall_bucket_key(rate, step_pct)
+        out[k] = out.get(k, 0.0) + amount
     return out
 
 
-def ask_walls(book: list, threshold: float) -> list[tuple[float, float]]:
-    """单一利率档金额 > threshold 的大墙,按利率从低到高(离盘口最近在前)。"""
-    if threshold <= 0:
-        return []
-    return sorted((r, a) for r, a in ask_amount_by_rate(book).items() if a > threshold + 1e-9)
+def mode_a_scan(book: list, cfg: dict) -> dict:
+    """模式 A 两阶段扫描。返回诊断字典:
 
-
-def nearest_ask_wall(book: list, cfg: dict) -> tuple[float, float] | None:
-    """离盘口最近(利率最低)的单一利率大墙 (日利率%, 金额);没有则 None。不做保底过滤。"""
-    walls = ask_walls(book, wall_threshold_amount(cfg))
-    return walls[0] if walls else None
-
-
-def qualifying_wall(book: list, cfg: dict) -> tuple[float, float] | None:
-    """可触发模式 A 的大墙:最近的大墙利率 >= 绝对保底 0.020%。
-
-    最近的大墙低于保底时整体放弃模式 A(即使更高利率处还有别的大墙),返回 None。
+    base_bucket / base_amount:第一阶段找到的最近基础墙(没有则 None)
+    start_bucket:第二阶段起点 = max(base_bucket + 1, 保底所在桶)
+    target_bucket / target_rate:目标墙(没有则 None)
+    path:"normal"(厚盘累计达标) / "vacuum"(真空区后第一档 >= 真空目标) / None
+    vacuum_at:触发真空区的桶(第三根连续薄桶)
+    reason:文字说明
     """
-    wall = nearest_ask_wall(book, cfg)
-    if wall is None:
+    step = wall_bucket_step_pct(cfg)
+    base_need = _cfg_float(cfg, "wall_base_amount", DEFAULT_WALL_BASE_AMOUNT)
+    confirm_need = _cfg_float(cfg, "wall_confirm_amount", DEFAULT_WALL_CONFIRM_AMOUNT)
+    vac_max = _cfg_float(cfg, "wall_vacuum_max_amount", DEFAULT_WALL_VACUUM_MAX_AMOUNT)
+    vac_n = max(1, int(_cfg_float(cfg, "wall_vacuum_consecutive_buckets", DEFAULT_WALL_VACUUM_CONSECUTIVE)))
+    vac_target = _cfg_float(cfg, "wall_vacuum_target_amount", DEFAULT_WALL_VACUUM_TARGET_AMOUNT)
+    res = {"base_bucket": None, "base_amount": None, "base_rate": None, "start_bucket": None,
+           "target_bucket": None, "target_rate": None, "path": None, "vacuum_at": None,
+           "cum_at_target": None, "reason": ""}
+    buckets = ask_bucket_amounts(book, step) if isinstance(book, list) else {}
+    if not buckets or base_need <= 0:
+        res["reason"] = "无卖盘或模式 A 关闭"
+        return res
+    # 第一阶段:最近(利率最低)的桶,合计 >= base_wall_amount。低于保底也只是跳过,不放弃模式 A。
+    base = None
+    for k in sorted(buckets):
+        if buckets[k] >= base_need - 1e-9:
+            base = k
+            break
+    if base is None:
+        res["reason"] = f"没有任何 0.001% 桶合计 >= {base_need:,.0f}"
+        return res
+    res["base_bucket"], res["base_amount"], res["base_rate"] = base, buckets[base], wall_bucket_rate(base, step)
+    floor_bucket = wall_bucket_key(absolute_floor_pct(cfg), step)
+    start = max(base + 1, floor_bucket)
+    res["start_bucket"] = start
+    max_bucket = max(buckets)
+    if max_bucket < start:
+        res["reason"] = "第二阶段起点已超过订单簿最高桶"
+        return res
+    cum = 0.0
+    thin = 0
+    for b in range(start, max_bucket + 1):
+        amt = buckets.get(b, 0.0)
+        cum += amt
+        if cum >= confirm_need - 1e-9:
+            res.update(target_bucket=b, target_rate=wall_bucket_rate(b, step), path="normal",
+                       cum_at_target=cum, reason="厚盘累计达标")
+            return res
+        thin = thin + 1 if amt < vac_max - 1e-9 else 0
+        if thin >= vac_n:
+            res["vacuum_at"] = b
+            for c in range(b + 1, max_bucket + 1):
+                if buckets.get(c, 0.0) >= vac_target - 1e-9:
+                    res.update(target_bucket=c, target_rate=wall_bucket_rate(c, step), path="vacuum",
+                               reason="真空区后第一档达标")
+                    return res
+            res["reason"] = "真空区后没有 >= 真空目标的桶"
+            return res
+    res["reason"] = "扫到订单簿末尾仍未找到目标墙"
+    return res
+
+
+def mode_a_target(book: list, cfg: dict) -> tuple[float, dict] | None:
+    """模式 A 目标墙 (目标墙日利率%, 诊断);没有目标墙时 None(走模式 B)。"""
+    res = mode_a_scan(book, cfg)
+    if res["target_rate"] is None:
         return None
-    if wall[0] < absolute_floor_pct(cfg) - 1e-12:
-        return None
-    return wall
+    return res["target_rate"], res
 
 
 def wall_front_rate(wall_rate: float, cfg: dict) -> float:
-    """模式 A 挂单价 = max(墙利率 - wall_undercut_pct, 绝对保底)。"""
+    """模式 A 挂单价 = max(目标墙利率 - wall_undercut_pct, 绝对保底)。"""
     return max(float(wall_rate) - wall_undercut_pct(cfg), absolute_floor_pct(cfg))
 
 
 def is_wall_front_offer(offer_rate: float, book: list, cfg: dict) -> bool:
-    """这笔挂单是否正守在某堵合格大墙前面(无状态,只看当前订单簿与挂单利率)。
+    """这笔挂单是否正守在当前模式 A 目标墙前面(无状态,只看当前订单簿与挂单利率)。
 
-    条件:模式 A 当前有效(最近的大墙 >= 保底),且存在单一利率档 > 门槛、利率 >= 保底的大墙,
-    使 max(墙利率 - 0.0001, 保底) 与挂单利率相差 <= 1e-6。
+    模式 A 当前能解析出目标墙,且挂单利率 ≈ max(目标墙利率 - 0.0001, 保底)(误差 <= 1e-6)时为真;
+    目标墙消失或移动后不再匹配,该挂单回到模式 B。
     """
-    if qualifying_wall(book, cfg) is None:
+    tgt = mode_a_target(book, cfg)
+    if tgt is None:
         return False
-    floor = absolute_floor_pct(cfg)
-    cur = float(offer_rate)
-    for rate, _amount in ask_walls(book, wall_threshold_amount(cfg)):
-        if rate < floor - 1e-12:
-            continue
-        if abs(wall_front_rate(rate, cfg) - cur) <= WALL_RATE_TOL_PCT:
-            return True
-    return False
+    return abs(wall_front_rate(tgt[0], cfg) - float(offer_rate)) <= WALL_RATE_TOL_PCT
 
 
 def split_sniper_main(available: float, total_capital: float, non_wall_open_amount: float,

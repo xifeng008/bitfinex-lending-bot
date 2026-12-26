@@ -21,11 +21,12 @@ def test_usd_and_ust_both_enabled():
 def test_usd_and_ust_independent_configs_with_new_strategy():
     cur = _config()["currencies"]
     usd, ust = cur["USD"], cur["UST"]
-    # 两套独立配置:除深度门槛外初期参数相同
+    # 两套独立配置:除深度门槛与模式 A 金额门槛外初期参数相同
     assert usd["ask_depth_target"] == 500000
     assert ust["ask_depth_target"] == 100000
-    assert {k: v for k, v in usd.items() if k != "ask_depth_target"} == \
-        {k: v for k, v in ust.items() if k != "ask_depth_target"}
+    per_ccy = {"ask_depth_target", "wall_base_amount", "wall_confirm_amount"}
+    assert {k: v for k, v in usd.items() if k not in per_ccy} == \
+        {k: v for k, v in ust.items() if k not in per_ccy}
     for c in (usd, ust):
         assert c["enabled"] is True
         assert c["reserve_amount"] == 0

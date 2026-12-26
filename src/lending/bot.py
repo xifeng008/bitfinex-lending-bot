@@ -12,8 +12,9 @@
 
 挂单天期硬性上限 MAX_PERIOD_DAYS(120 天),config 设更大也会被压回来。
 
-2026-12-26 策略:95% 主仓 + 5% 狙击仓。主仓在卖盘出现单一利率档 > 150 万的合格大墙(>= 0.020%)时
-走模式 A,挂 墙利率 - 0.0001%,墙在就不降价,墙消失回到模式 B;狙击仓始终走模式 B。
+2026-12-26 策略:95% 主仓 + 5% 狙击仓。主仓按 0.001% 分桶做两阶段大墙扫描:先找最近的基础墙(UST 80 万 / USD 150 万),再向上累计
+(UST 50 万 / USD 100 万)或经真空区找目标墙;找到时走模式 A,挂 目标墙利率 - 0.0001%,目标墙前价不变就不降价,
+否则回到模式 B;狙击仓始终走模式 B。
 模式 B:新资金起挂 max(min(FRR, 0.045%), 累计卖盘深度价, 0.020%);既有挂单每 40 分钟
 在仍高于深度价时降 0.0008%/日,降到深度价停住排队,绝不低于 0.020%/日。
 设 DRY_RUN=1 只会印出将执行的动作,不会真的下单/取消。
@@ -70,12 +71,11 @@ from lending.pricing import (
     depth_step_target,
     dual_anchor_start_rate,
     is_wall_front_offer,
-    nearest_ask_wall,
-    qualifying_wall,
+    mode_a_scan,
     sniper_pct,
     split_sniper_main,
+    wall_bucket_step_pct,
     wall_front_rate,
-    wall_threshold_amount,
     should_recall_unused_loan,
     unused_recall_spread,
     destination_rate,
@@ -352,7 +352,7 @@ def submit_offer(client: Bitfinex, symbol: str, amount: float, rate_pct: float, 
 
 
 
-BOOK_LEN = 250  # P0 每侧最多 250 档;用 250 以免 150 万大墙落在 100 档之外
+BOOK_LEN = 250  # P0 每侧最多 250 档;用 250 以免大墙落在 100 档之外
 
 
 def fetch_funding_book(client: Bitfinex, symbol: str) -> list | None:
@@ -525,9 +525,9 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
     book_raw = fetch_funding_book(client, symbol)
     depth_rate = (ask_depth_rate_from_book(book_raw, ask_depth_target(cfg))
                   if book_raw is not None and ask_depth_target(cfg) > 0 else None)
-    # 模式 A:最近(利率最低)的单一利率大墙 > wall_threshold_amount;低于保底则整体放弃模式 A。
-    nearest_wall = nearest_ask_wall(book_raw, cfg) if book_raw is not None else None
-    wall = qualifying_wall(book_raw, cfg) if book_raw is not None else None
+    # 模式 A(升级版):0.001% 分桶 → 第一阶段找最近基础墙 → 第二阶段向上累计/真空区找目标墙。
+    scan = mode_a_scan(book_raw, cfg) if book_raw is not None else None
+    wall = (scan["target_rate"], scan) if scan is not None and scan["target_rate"] is not None else None
     wall_rate_a = wall_front_rate(wall[0], cfg) if wall is not None else None
     normal_floor = float(cfg.get("min_daily_rate_pct", 0.0))
     start_rate_now = dual_anchor_start_rate(depth_rate, frr_pct, cfg)
@@ -537,17 +537,28 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
     log(f"{currency}: 深度参考价(卖盘累计 {ask_depth_target(cfg):,.0f}) {depth_s},"
         f"牌价 FRR {frr_s},本轮起始挂价 {start_rate_now:.6f}%/日"
         f" (APR {start_rate_now * 365:.2f}%),保底 {normal_floor:.4f}%/日")
-    thr = wall_threshold_amount(cfg)
-    if book_raw is None:
+    if book_raw is None or scan is None:
         log(f"{currency}: 大墙检测:订单簿不可用,本轮全部按模式 B")
-    elif wall is not None:
-        log(f"{currency}: 大墙检测:最近单一利率 > {thr:,.0f} 的大墙 {wall[0]:.6f}%/日"
-            f"(金额 {wall[1]:,.0f}) → 模式 A 生效,主仓挂墙前 {wall_rate_a:.6f}%/日,不降价;狙击仓按模式 B")
-    elif nearest_wall is not None:
-        log(f"{currency}: 大墙检测:最近单一利率 > {thr:,.0f} 的大墙 {nearest_wall[0]:.6f}%/日"
-            f"(金额 {nearest_wall[1]:,.0f}) 低于保底 → 放弃模式 A,全部按模式 B")
     else:
-        log(f"{currency}: 大墙检测:无单一利率档 > {thr:,.0f} 的大墙 → 全部按模式 B")
+        step = wall_bucket_step_pct(cfg)
+        if scan["base_bucket"] is None:
+            stage1 = f"第一阶段:无基础墙({scan['reason']})"
+        else:
+            stage1 = (f"第一阶段:基础墙桶 {scan['base_rate']:.3f}%/日"
+                      f"(金额 {scan['base_amount']:,.0f})")
+            if scan["start_bucket"] is not None:
+                stage1 += f",第二阶段从 {scan['start_bucket'] * step:.3f}% 起向上扫"
+        if wall is not None:
+            if scan["path"] == "vacuum":
+                stage2 = (f"第二阶段:真空区(截至桶 {scan['vacuum_at'] * step:.3f}% "
+                          f"连续薄桶)→ 跳到桶 {scan['target_rate']:.3f}%/日")
+            else:
+                stage2 = (f"第二阶段:厚盘累计 {scan['cum_at_target']:,.0f} 达标,"
+                          f"目标墙桶 {scan['target_rate']:.3f}%/日")
+            log(f"{currency}: 大墙检测:{stage1};{stage2} → 模式 A 生效,"
+                f"主仓挂墙前 {wall_rate_a:.6f}%/日,不降价;狙击仓按模式 B")
+        else:
+            log(f"{currency}: 大墙检测:{stage1};{scan['reason']} → 全部按模式 B")
 
     # 已撮合贷款一律不动:已使用 credits 与未使用 loans 都不收回(recall_unused_loans 默认 false)。
     close_unused_loans_below_floor(client, symbol, currency, cfg, dry_run, depth_rate=depth_rate)
@@ -771,8 +782,8 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
     #    刚做完零头并单时,第一笔继承被撤单的出生时间与定价市场,递减定价才不会重来。
     # 若本轮没有算到清算价(成交失败),新单仍按用户下限挂,不用订单簿最优价。
     plan_clearing = clearing_by_market or {REFERENCE_PERIOD_DAYS: None}
-    # 95% 主仓 / 5% 狙击仓:有合格大墙时,狙击仓剩余额度内的新资金走模式 B,其余走模式 A 墙前;
-    # 没有合格大墙时全部走模式 B。
+    # 95% 主仓 / 5% 狙击仓:有模式 A 目标墙时,狙击仓剩余额度内的新资金走模式 B,其余走模式 A 墙前;
+    # 没有目标墙时全部走模式 B。
     portions: list[tuple[float, str, float | None]] = []  # (金额, 模式标签, 固定利率或 None=模式 B)
     if wall is not None and book_raw is not None:
         live_after = live_offers_or_snapshot(client, symbol, offers, repriced, dry_run)
