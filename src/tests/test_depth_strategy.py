@@ -118,11 +118,10 @@ def test_step_down_0008_after_30_minutes_when_above_depth():
 
 
 def test_step_stops_at_depth_rate():
-    # 高于深度价但差距小于一步:只降到深度价
-    assert depth_step_target(0.0305, 90, 0.0302, USD) == pytest.approx(0.0302)
-    # 已等于或低于深度价:停住排队
-    assert depth_step_target(0.0302, 600, 0.0302, USD) == pytest.approx(0.0302)
-    assert depth_step_target(0.0290, 600, 0.0302, USD) == pytest.approx(0.0290)
+    # 模式 B 降价不再夹深度价:无论深度价高低,满 30 分钟都降 0.0008
+    assert depth_step_target(0.0305, 90, 0.0302, USD) == pytest.approx(0.0297)
+    assert depth_step_target(0.0302, 600, 0.0302, USD) == pytest.approx(0.0294)
+    assert depth_step_target(0.0290, 600, 0.0302, USD) == pytest.approx(0.0282)
 
 
 def test_step_never_below_0020_floor():
@@ -324,12 +323,13 @@ def test_bot_high_rate_step_not_blocked_by_tolerance_and_uses_120d():
 
 def test_bot_step_stops_when_offer_at_or_below_depth():
     now = time.time() * 1000
+    # 模式 B 不再因 <= 深度价而停住:满 30 分钟照降 0.0008
     c = FakeClient(offers=[_offer(1, 0.0280, 300, now)], book=DEPTH_BOOK_USD, frr=0.0003)  # = 深度价 0.028
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
-    assert c.cancelled == []
+    assert c.cancelled == [1] and _rates(c) == [pytest.approx(0.0272)]
     c2 = FakeClient(offers=[_offer(2, 0.0270, 300, now, period=4)], book=DEPTH_BOOK_USD, frr=0.0003)
     run_currency(c2, "USD", dict(USD), dry_run=False, verbose=False)
-    assert c2.cancelled == []
+    assert c2.cancelled == [2] and _rates(c2) == [pytest.approx(0.0262)]
 
 
 def test_bot_steps_even_without_fresh_30d_trades_and_when_book_fails():
@@ -462,7 +462,7 @@ def test_bot_new_funds_respect_frr_cap():
     for ccy, cfg in (("USD", USD), ("UST", UST)):
         c = FakeClient(book=high_book, frr=0.000596, available=500)
         run_currency(c, ccy, dict(cfg), dry_run=False, verbose=False)
-        assert _rates(c) == [pytest.approx(0.055)]  # 深度价 0.055 > 0.035 → 直接挂深度价
+        assert _rates(c) == [pytest.approx(0.05)]  # 深度价 0.055 > 0.035 → 深度价,但封顶 0.050
 
     c = FakeClient(book=low_book, frr=0.00036, available=500)
     run_currency(c, "UST", dict(UST), dry_run=False, verbose=False)

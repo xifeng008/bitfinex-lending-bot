@@ -719,21 +719,19 @@ def depth_step_target(current_rate: float, age_minutes: float, depth_rate: float
 
     - 当前利率低于绝对保底:抬回保底。
     - 在当前利率上挂了不到 rate_step_minutes(40 分钟):不动。
-    - 深度价可用且当前利率 <= 深度价:停住排队,不降。
-    - 深度价可用且当前利率 > 深度价:降到 max(当前 - step, 深度价, 保底)。
-    - 深度价不可用:按时间降到 max(当前 - step, 保底),不冻结。
+    - 满 rate_step_minutes 后无条件降到 max(当前 - step, 模式 B 下限 0.025%),不夹实时深度参考价。
+    - depth_rate 参数保留以兼容既有调用,不再参与降价。
     """
+    # 模式 B 降价不再夹实时深度参考价:每满 rate_step_minutes 无条件降一档,只以模式 B 下限 0.025% 为底。
     floor = mode_b_floor_pct(cfg)
     cur = float(current_rate)
     if cur < floor - 1e-12:
         return floor
     if age_minutes + 1e-9 < rate_step_minutes(cfg):
         return cur
-    step = rate_step_pct(cfg)
-    stop = mode_b_depth_floor(depth_rate, cfg)
-    if cur <= stop + 1e-12:
+    if cur <= floor + 1e-12:
         return cur
-    return max(cur - step, stop, floor)
+    return max(cur - rate_step_pct(cfg), floor)
 
 
 def unused_recall_spread(cfg: dict) -> float:
@@ -978,6 +976,7 @@ DEFAULT_MODE_B_LOW_DEPTH_THRESHOLD_PCT = 0.033
 DEFAULT_MODE_B_LOW_DEPTH_START_PCT = 0.033
 DEFAULT_MODE_B_DEPTH_UNDERCUT_PCT = 0.001
 DEFAULT_MODE_B_MIN_DAILY_RATE_PCT = 0.025
+DEFAULT_MODE_B_MAX_START_RATE_PCT = 0.05  # 模式 B 起挂价上限
 
 
 def mode_b_floor_pct(cfg: dict) -> float:
@@ -1016,7 +1015,11 @@ def mode_b_start_rate(depth_rate: float | None, cfg: dict) -> float:
     d = _depth_or_none(depth_rate)
     if d is not None and d > 0 and d > threshold + 1e-12:
         undercut = max(0.0, _cfg_float(cfg, "mode_b_depth_undercut_pct", DEFAULT_MODE_B_DEPTH_UNDERCUT_PCT))
-        return max(d - undercut, floor)
+        rate = d - undercut
+        cap = _cfg_float(cfg, "mode_b_max_start_rate_pct", DEFAULT_MODE_B_MAX_START_RATE_PCT)
+        if cap > 0:
+            rate = min(rate, cap)
+        return max(rate, floor)
     return max(low_start, floor)
 
 

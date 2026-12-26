@@ -893,11 +893,11 @@ def test_mode_b_start_follows_depth_only_above_0030():
 
 def test_mode_b_step_down_clamps_to_live_depth():
     now = time.time() * 1000
-    # 深度价 0.0355 > 0.035 → 深度下限 0.0355(不减价);0.0360 - 0.0008 = 0.0352 < 0.0355 → 夹到 0.0355
+    # 不再夹深度价:0.0360 - 0.0008 = 0.0352,即使深度价 0.0355 更高
     book = [_row(0.0200, 100_000), _row(0.0355, 1_200_000)]  # USD 25 万深度在 0.0355
     c = FakeClient(offers=[_offer(1, 0.0360, 31, now)], book=book, frr=0.0003)
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
-    assert _rates(c) == [pytest.approx(0.0355)]
+    assert _rates(c) == [pytest.approx(0.0352)]
     # 深度价 0.0300:正常降 0.0008
     c2 = FakeClient(offers=[_offer(2, 0.0360, 31, now)], book=[_row(0.0300, 400_000)], frr=0.0003)
     run_currency(c2, "USD", dict(USD), dry_run=False, verbose=False)
@@ -1052,7 +1052,7 @@ def test_pure_mode_b_without_wall_still_uses_depth_start_and_clamp():
     now = time.time() * 1000
     c2 = FakeClient(offers=[_offer(1, 0.0360, 31, now)], book=no_wall, frr=0.0003)
     run_currency(c2, "USD", dict(USD), dry_run=False, verbose=False)
-    assert _live_rates(c2) == [pytest.approx(0.0355)]  # 深度下限 0.0355,夹住
+    assert _live_rates(c2) == [pytest.approx(0.0352)]  # 不夹深度价,照降 0.0008
     low = [_row(0.0200, 100_000), _row(0.0250, 100_000)]
     c3 = FakeClient(book=low, frr=0.0009, available=500)
     run_currency(c3, "USD", dict(USD), dry_run=False, verbose=False)
@@ -1178,10 +1178,9 @@ def test_1755_mode_b_start_and_floor():
         assert depth_step_target(0.0255, 31, None, cfg) == pytest.approx(0.0250)
         assert depth_step_target(0.0250, 31, 0.0200, cfg) == pytest.approx(0.0250)
         assert depth_step_target(0.0220, 1, None, cfg) == pytest.approx(0.0250)
-        # 深度价 > 0.035 → 夹到深度价(不减价)
-        assert depth_step_target(0.0405, 31, 0.0400, cfg) == pytest.approx(0.0400)
-        # 深度价 <= 0.035 → 夹到深度价
-        assert depth_step_target(0.0305, 31, 0.0300, cfg) == pytest.approx(0.0300)
+        # 不再夹深度价
+        assert depth_step_target(0.0405, 31, 0.0400, cfg) == pytest.approx(0.0397)
+        assert depth_step_target(0.0305, 31, 0.0300, cfg) == pytest.approx(0.0297)
 
 
 def test_1755_dead_wall_step_down_floor_still_0020():
@@ -1218,3 +1217,47 @@ def test_stage1_direct_front_run_at_or_below_0045_still_works():
         assert s["path"] == "direct" and s["target_rate"] == pytest.approx(0.039)
         s = mode_a_scan([_row(0.0440, 2_000_000)], cfg)
         assert s["path"] == "direct" and s["target_rate"] == pytest.approx(0.044)
+
+
+# ---------------------------------------------------------------- 模式 B 起挂封顶 0.050 + 降价不夹深度价
+
+def test_mode_b_start_capped_at_0050():
+    from lending.pricing import mode_b_start_rate
+    for cfg in (USD, UST):
+        assert cfg["mode_b_max_start_rate_pct"] == 0.05
+        assert mode_b_start_rate(0.0548, cfg) == pytest.approx(0.0500)
+        assert mode_b_start_rate(0.0500, cfg) == pytest.approx(0.0500)
+        assert mode_b_start_rate(0.0420, cfg) == pytest.approx(0.0420)
+        assert mode_b_start_rate(0.0300, cfg) == pytest.approx(0.0350)
+        assert mode_b_start_rate(None, cfg) == pytest.approx(0.0350)
+
+
+def test_mode_b_step_down_ignores_live_depth_and_floors_0025():
+    from lending.pricing import depth_step_target, period_for_rate
+    now = time.time() * 1000
+    # UST:25 万深度价停在 0.0548,0.050 挂满 30 分钟仍降到 0.0492
+    book = [_row(0.0300, 100_000), _row(0.0548, 300_000), _row(0.0620, 20_000_000)]
+    assert mode_a_target(book, UST) is None
+    c = FakeClient(offers=[_offer(1, 0.0500, 31, now)], book=book, frr=0.0005)
+    run_currency(c, "UST", dict(UST), dry_run=False, verbose=False)
+    assert c.cancelled == [1]
+    assert _rates(c) == [pytest.approx(0.0492)]
+    assert _submitted(c)[0][2] == period_for_rate(0.0492) == 60
+    # 未满 30 分钟不降
+    c0 = FakeClient(offers=[_offer(2, 0.0500, 29, now)], book=book, frr=0.0005)
+    run_currency(c0, "UST", dict(UST), dry_run=False, verbose=False)
+    assert c0.cancelled == []
+    for cfg in (USD, UST):
+        assert depth_step_target(0.0500, 30, 0.0548, cfg) == pytest.approx(0.0492)
+        assert depth_step_target(0.0255, 30, 0.0548, cfg) == pytest.approx(0.0250)
+        assert depth_step_target(0.0250, 300, 0.0548, cfg) == pytest.approx(0.0250)
+
+
+def test_mode_a_wall_takes_over_mode_b_offer_after_10_minutes():
+    now = time.time() * 1000
+    # 模式 B 挂在 0.0492,此时出现 USD 模式 A 巨墙 0.039 → 墙前 0.038;满 10 分钟接管
+    c = FakeClient(offers=[_offer(1, 0.0492, 11, now)], book=USD_THICK, frr=0.0003)
+    run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
+    front = wall_front_rate(mode_a_scan(USD_THICK, USD)["target_rate"], USD)
+    assert c.cancelled == [1]
+    assert _rates(c) == [pytest.approx(front)]
