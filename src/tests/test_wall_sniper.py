@@ -25,6 +25,8 @@ from lending.pricing import (
     wall_bucket_key,
     wall_bucket_rate,
     wall_front_rate,
+    wall_hold_max_minutes,
+    wall_hold_timed_out,
 )
 
 CFG_ALL = json.loads(open("config.json", encoding="utf-8").read())["currencies"]
@@ -456,7 +458,7 @@ def test_bot_logs_stage_details(capsys):
 
 def test_wall_front_offer_does_not_step_down_while_target_persists():
     now = time.time() * 1000
-    c = FakeClient(offers=[_offer(1, 0.0279, 600, now, period=4)], book=USD_THICK, frr=0.00036)
+    c = FakeClient(offers=[_offer(1, 0.0279, 100, now, period=4)], book=USD_THICK, frr=0.00036)
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
     assert c.cancelled == [] and c.submitted == []
     assert is_wall_front_offer(0.0279, USD_THICK, USD)
@@ -519,3 +521,106 @@ def test_loans_and_credits_never_touched_with_wall():
                    available=1000)
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
     assert c.closed == []
+
+
+
+# ---------------------------------------------------------------- 2h timeout fuse
+
+def test_config_wall_hold_max_minutes_default_and_value():
+    assert USD["wall_hold_max_minutes"] == 120 and UST["wall_hold_max_minutes"] == 120
+    assert wall_hold_max_minutes({}) == 120
+    assert wall_hold_timed_out(119.9, USD) is False
+    assert wall_hold_timed_out(120, USD) is True
+    assert wall_hold_timed_out(10_000, {"wall_hold_max_minutes": 0}) is False
+
+
+def test_mode_a_offer_under_120_minutes_held_while_wall_persists():
+    now = time.time() * 1000
+    for age in (30, 119):
+        c = FakeClient(offers=[_offer(1, 0.0279, age, now, period=4)], book=USD_THICK, frr=0.00036)
+        run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
+        assert c.cancelled == [] and c.submitted == []
+
+
+def test_mode_a_offer_timeout_same_dead_wall_above_depth_steps_down_mode_b():
+    now = time.time() * 1000
+    # USD_THICK:深度价 0.025 < 0.0279 → 超时释放后按模式 B 降 0.0008
+    c = FakeClient(offers=[_offer(1, 0.0279, 120, now, period=4)], book=USD_THICK, frr=0.00036)
+    run_currency(c, "USD", dict(USD), dry_run=False, verbose=True)
+    assert c.cancelled == [1]
+    assert _rates(c) == [pytest.approx(0.0271)]
+    assert _rates(c) != [pytest.approx(0.0279)]  # 不在原死墙价重挂
+    # 新单利率已不是墙前价,之后按模式 B 正常每 40 分钟降
+    assert is_wall_front_offer(0.0271, USD_THICK, USD) is False
+
+
+def test_mode_a_timeout_then_next_step_waits_40_minutes_no_loop():
+    now = time.time() * 1000
+    c = FakeClient(offers=[_offer(1, 0.0279, 180, now, period=4)], book=USD_THICK, frr=0.00036)
+    run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
+    assert _rates(c) == [pytest.approx(0.0271)]
+    new_id = c.offers[0][0]
+    c.submitted.clear(); c.cancelled.clear()
+    run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
+    assert c.cancelled == [] and c.submitted == []
+    # 40 分钟后再降一档
+    OFFER_BORN.clear()  # 模拟重启:年龄改由交易所 created_ms 决定
+    c.offers = [_offer(new_id, 0.0271, 41, time.time() * 1000, period=4)]
+    run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
+    assert _rates(c) == [pytest.approx(0.0263)]
+
+
+def test_mode_a_timeout_same_dead_wall_at_or_below_depth_stays_put():
+    now = time.time() * 1000
+    # 基础墙在 0.014(< 0.020),第二阶段目标桶 0.020 → 墙前价 0.020 = 保底;深度价 <= 0.020 或更高都不该撤单
+    book = [_row(0.0140, 6_700_000), _row(0.0200, 1_200_000), _row(0.0210, 100_000)]
+    scan = mode_a_scan(book, USD)
+    assert scan["target_rate"] == pytest.approx(0.020)
+    assert is_wall_front_offer(0.0200, book, USD)
+    c = FakeClient(offers=[_offer(1, 0.0200, 300, now, period=2)], book=book, frr=0.00036)
+    run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
+    assert c.cancelled == [] and c.submitted == []
+    # 再跑一轮仍然不动,没有反复撤挂
+    run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
+    assert c.cancelled == [] and c.submitted == []
+
+
+def test_mode_a_offer_wall_disappeared_falls_back_to_mode_b_regardless_of_timeout():
+    now = time.time() * 1000
+    gone = [_row(0.0200, 600_000), _row(0.0280, 300_000)]
+    for n, age in enumerate((10, 300)):
+        for t in (OFFER_BORN, OFFER_START_RATE):
+            t.clear()
+        c = FakeClient(offers=[_offer(1 + n, 0.0279, age, now, period=4)], book=gone, frr=0.00036)
+        run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
+        if age < 40:
+            assert c.cancelled == []
+        else:
+            assert c.cancelled == [1 + n]
+            assert _rates(c) == [pytest.approx(0.0271)]
+
+
+def test_mode_a_offer_wall_moved_reevaluates_via_mode_b():
+    now = time.time() * 1000
+    moved = [
+        _row(0.0250, 2_000_000),
+        _row(0.0260, 100_000),
+        _row(0.0270, 100_000),
+        _row(0.0280, 100_000),
+        _row(0.0290, 100_000),
+        _row(0.0300, 700_000),
+    ]
+    assert mode_a_scan(moved, USD)["target_rate"] == pytest.approx(0.030)
+    c = FakeClient(offers=[_offer(1, 0.0279, 50, now, period=4)], book=moved, frr=0.00036)
+    run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
+    assert c.cancelled == [1]
+    assert _rates(c) == [pytest.approx(0.0271)]
+
+
+def test_timeout_uses_exchange_created_time_after_restart():
+    now = time.time() * 1000
+    # 内存表为空(模拟重启),年龄来自交易所 created_ms
+    OFFER_BORN.clear()
+    c = FakeClient(offers=[_offer(9, 0.0279, 121, now, period=4)], book=USD_THICK, frr=0.00036)
+    run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
+    assert c.cancelled == [9]

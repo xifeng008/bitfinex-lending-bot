@@ -76,6 +76,8 @@ from lending.pricing import (
     split_sniper_main,
     wall_bucket_step_pct,
     wall_front_rate,
+    wall_hold_max_minutes,
+    wall_hold_timed_out,
     should_recall_unused_loan,
     unused_recall_spread,
     destination_rate,
@@ -656,9 +658,16 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
         # 模式 A 墙前挂单:所守的大墙仍在(且模式 A 仍有效)时不降价。
         # 无状态判断:只看当前订单簿与挂单利率,长跑重启后同样成立。
         if book_raw is not None and is_wall_front_offer(rate_now, book_raw, cfg):
-            if verbose:
-                log(f"{currency}: 挂单 #{oid} {amount_s(offer)} @ {rate_now:.4f}%/日 守在大墙前(模式 A),大墙仍在,不降价")
-            continue
+            # 2 小时超时熔断:按交易所挂单创建时间计算守候时长,长跑重启后同样成立。
+            wall_age_min = max(0.0, (now_ms - created_ms) / 60_000)
+            if not wall_hold_timed_out(wall_age_min, cfg):
+                if verbose:
+                    log(f"{currency}: 挂单 #{oid} {amount_s(offer)} @ {rate_now:.4f}%/日 守在大墙前(模式 A),"
+                        f"大墙仍在,已守 {wall_age_min:.0f}/{wall_hold_max_minutes(cfg):.0f} 分钟,不降价")
+                continue
+            # 超时且仍是同一墙前价:不在原价撤单重挂(保住排队位置),释放墙前锁定,交给下面的模式 B 降价。
+            log(f"{currency}: 挂单 #{oid} {amount_s(offer)} @ {rate_now:.4f}%/日 守在大墙前已 {wall_age_min:.0f} 分钟"
+                f"(>= {wall_hold_max_minutes(cfg):.0f}),超时释放,改按模式 B 降价")
         target = depth_step_target(rate_now, step_age_min, depth_rate, cfg)
         # 天期只由挂单利率决定,旧的「改挂短/长天期市场」不再单独触发撤单重挂,
         # 否则会在利率不变时反复撤单并把 40 分钟降价计时清零。

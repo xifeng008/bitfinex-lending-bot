@@ -887,6 +887,22 @@ def mode_a_target(book: list, cfg: dict) -> tuple[float, dict] | None:
     return res["target_rate"], res
 
 
+DEFAULT_WALL_HOLD_MAX_MINUTES = 120.0  # 模式 A 墙前挂单最长守候时间(分钟),超时释放回模式 B
+
+
+def wall_hold_max_minutes(cfg: dict) -> float:
+    """模式 A 墙前挂单最长守候分钟数。缺失或无效时默认 120;<= 0 表示不设超时(一直守到墙消失)。"""
+    return _cfg_float(cfg, "wall_hold_max_minutes", DEFAULT_WALL_HOLD_MAX_MINUTES)
+
+
+def wall_hold_timed_out(offer_age_minutes: float, cfg: dict) -> bool:
+    """墙前挂单是否已守满 wall_hold_max_minutes(按交易所挂单创建时间计算的年龄)。"""
+    limit = wall_hold_max_minutes(cfg)
+    if limit <= 0:
+        return False
+    return float(offer_age_minutes) + 1e-9 >= limit
+
+
 def wall_front_rate(wall_rate: float, cfg: dict) -> float:
     """模式 A 挂单价 = max(目标墙利率 - wall_undercut_pct, 绝对保底)。"""
     return max(float(wall_rate) - wall_undercut_pct(cfg), absolute_floor_pct(cfg))
