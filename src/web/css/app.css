@@ -522,11 +522,16 @@ main { max-width: 600px; margin: 0 auto; padding: 14px var(--pad) 8px; }
 .th-sort {
   border: 0; background: transparent; color: inherit; font: inherit; padding: 0;
   display: inline-flex; align-items: center; gap: 3px; cursor: pointer; transition: color 0.14s ease;
+  white-space: nowrap; flex-wrap: nowrap;
 }
 .th-sort:hover { color: var(--text); }
 .th-sort.on { color: var(--mint-bright); }
-.th-sort .sort-ico { font-size: 11px; line-height: 1; opacity: 0.9; color: var(--text-soft, var(--muted)); }
-.th-sort.on .sort-ico { opacity: 1; color: var(--mint-bright); }
+.th-sort .sort-ico { display: block; width: 8px; height: 12px; flex: 0 0 auto; overflow: visible; }
+.th-sort .sort-ico path { fill: var(--muted); opacity: 0.75; transition: fill 0.14s ease, opacity 0.14s ease; }
+.th-sort .sort-ico.asc .sort-up,
+.th-sort .sort-ico.desc .sort-down { fill: var(--mint-bright); opacity: 1; }
+.th-sort .sort-ico.asc .sort-down,
+.th-sort .sort-ico.desc .sort-up { fill: var(--muted); opacity: 0.4; }
 .pos-table td { text-align: right; padding: 9px 0 9px 6px; border-top: 1px solid var(--line); font-size: 12.5px; white-space: nowrap; vertical-align: middle; }
 .pos-table tbody tr.pos-row { cursor: pointer; transition: background 0.14s ease; }
 .pos-table tbody tr.pos-row:hover { background: var(--mint-dim); }

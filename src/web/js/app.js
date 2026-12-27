@@ -809,8 +809,9 @@ function renderMarketCards(d, unit) {
 }
 
 function sortArrow(key) {
-  if (posSort.key !== key) return '<span class="sort-ico">↕</span>';
-  return `<span class="sort-ico">${posSort.dir === "desc" ? "▼" : "▲"}</span>`;
+  // 内联 SVG 双三角:避免 iOS 把上下箭头字符渲染成蓝色 emoji。未排序两枚灰色;升序上三角 / 降序下三角高亮。
+  const state = posSort.key !== key ? "none" : (posSort.dir === "asc" ? "asc" : "desc");
+  return `<svg class="sort-ico ${state}" viewBox="0 0 8 12" width="8" height="12" aria-hidden="true" focusable="false"><path class="sort-up" d="M4 0.9 7.3 4.9H0.7Z"/><path class="sort-down" d="M4 11.1 0.7 7.1h6.6Z"/></svg>`;
 }
 
 function renderPositionCard(d, unit) {
