@@ -4,8 +4,8 @@ const earnFilter = { from: "", to: "", preset: "7" };
 let chartRange = "14";
 let chartType = "line"; // "line" | "bar" | "cum"
 let posTab = "lent"; // "lent" | "offers"
-let posMatFilter = null; // null | "7" | "30" | "gt30"
-let posSort = { key: "rate", dir: "desc" }; // "rate" | "amount" | "days"
+let posMatFilter = null; // null(=全部) | "7" | "30" | "gt30"
+let posSort = { key: "rate", dir: "desc" }; // "rate" | "apr" | "amount" | "days" | "share"
 const expandedPosGroups = new Set();
 let lastPosCtx = null;
 let mobileTab = "overview"; // "overview" | "positions" | "earnings"
@@ -251,7 +251,9 @@ function bindStaticControls() {
       const pill = e.target.closest(".mat-pill");
       const key = pill && pill.dataset.mat;
       if (!key) return;
-      posMatFilter = posMatFilter === key ? null : key;
+      // 「全部」是明确的“显示全部”入口:已选时再点仍保持全部;其余卡片保留再次点击取消筛选。
+      if (key === "all") posMatFilter = null;
+      else posMatFilter = posMatFilter === key ? null : key;
       if (lastPosCtx) renderPositionCard(lastPosCtx.d, lastPosCtx.unit);
     });
   }
@@ -598,6 +600,14 @@ function renderMaturityStrip(hostId, items, total) {
   }
   const buckets = computeMaturityBuckets(items, total);
   el.hidden = false;
+  const allAmt = (items || []).reduce((s, p) => s + (Number(p.amount) || 0), 0);
+  const allActive = posMatFilter == null;
+  const allCard = `
+    <button type="button" class="mat-pill mat-all${allActive ? " active" : ""}" data-mat="all" aria-pressed="${allActive}" title="点击显示全部在贷仓位">
+      <div class="mat-lab">全部</div>
+      <div class="mat-amt">${esc(maskAmt(allAmt, 0))}</div>
+      <div class="mat-sub">${(items || []).length} 笔 · ${total > 0 ? Math.min(100, (allAmt / total) * 100).toFixed(0) : "0"}%</div>
+    </button>`;
   el.innerHTML = buckets.map(b => {
     const isActive = posMatFilter === b.key;
     const cls = `mat-pill${b.soon && b.amt > 0 ? " soon" : ""}${isActive ? " active" : ""}`;
@@ -607,7 +617,7 @@ function renderMaturityStrip(hostId, items, total) {
       <div class="mat-amt">${esc(maskAmt(b.amt, 0))}</div>
       <div class="mat-sub">${b.count} 笔 · ${b.pct.toFixed(0)}%</div>
     </button>`;
-  }).join("");
+  }).join("") + allCard;
 }
 
 // ===== 合并视图:「全部 (USDT+USD)」 =====
@@ -870,22 +880,29 @@ function renderPositionCard(d, unit) {
   const groups = groupByRate(activeItems);
   const dir = posSort.dir === "asc" ? 1 : -1;
   groups.sort((a, b) => {
-    if (posSort.key === "amount") return (a.amount - b.amount) * dir || (b.rate - a.rate);
+    // 「占比」= 该组金额 / 当前展示口径的合计,与金额同序。
+    if (posSort.key === "amount" || posSort.key === "share") return (a.amount - b.amount) * dir || (b.rate - a.rate);
     if (posSort.key === "days") {
       const da = a.avgDays == null ? 9999 : a.avgDays;
       const db = b.avgDays == null ? 9999 : b.avgDays;
       return (da - db) * dir || (b.rate - a.rate);
     }
+    // 「年化 / 实际」= 日利率 × 365(实际 = 年化 × 0.85),与日利率同序。
     return (a.rate - b.rate) * dir || (b.amount - a.amount);
   });
 
+  const sortTh = (key, label) => {
+    const on = posSort.key === key;
+    const aria = on ? (posSort.dir === "desc" ? "descending" : "ascending") : "none";
+    return `<th aria-sort="${aria}"><button type="button" class="th-sort${on ? " on" : ""}" data-sort="${key}" title="点击按${label}排序">${label}${sortArrow(key)}</button></th>`;
+  };
   const head = `<thead><tr>
-    <th><button type="button" class="th-sort${posSort.key === "rate" ? " on" : ""}" data-sort="rate">日利率${sortArrow("rate")}</button></th>
-    <th>年化 / 实际</th>
+    ${sortTh("rate", "日利率")}
+    ${sortTh("apr", "年化 / 实际")}
     <th>笔数</th>
-    <th><button type="button" class="th-sort${posSort.key === "amount" ? " on" : ""}" data-sort="amount">金额${sortArrow("amount")}</button></th>
-    <th><button type="button" class="th-sort${posSort.key === "days" ? " on" : ""}" data-sort="days">剩余到期${sortArrow("days")}</button></th>
-    <th>占比</th>
+    ${sortTh("amount", "金额")}
+    ${sortTh("days", "剩余到期")}
+    ${sortTh("share", "占比")}
   </tr></thead>`;
 
   const chevSvg = '<svg class="pos-chev" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>';

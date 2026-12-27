@@ -1,5 +1,5 @@
 
-"""前端看板「仓位」到期条:7 日内 / 30 日内 / 30 日以上,三张卡都可点击筛选。"""
+"""前端看板「仓位」到期条:7 日内 / 30 日内 / 30 日以上 / 全部,四张卡都可点击。"""
 import json
 import shutil
 import subprocess
@@ -76,6 +76,9 @@ const harness = `
   click("gt30"); out.gt30off = pick(snap());
   click("7"); out.d7 = pick(snap());
   click("30"); out.d30 = pick(snap());
+  click("all"); out.all = pick(snap());
+  click("all"); out.allAgain = pick(snap());
+  click("gt30"); click("all"); out.gt30ThenAll = pick(snap());
   for (const f of document.getElementById("posFilterBar")._listeners.click || []) f({ target: { closest: sel => (sel === ".pos-filter-clear" ? {} : null) } });
   out.cleared = pick(snap());
   const d2 = { lent: { total: 100, items: [mk(3, 100)] }, offers: [] };
@@ -120,8 +123,10 @@ def test_maturity_strip_buckets_and_click_filters(tmp_path):
         {"key": "30", "lab": "30 日内到期", "amt": 10000, "count": 4},
         {"key": "gt30", "lab": "30 日以上", "amt": 3329.07, "count": 4},
     ]
-    assert out["initial"]["labels"] == ["7 日内到期", "30 日内到期", "30 日以上"]
+    assert out["initial"]["labels"] == ["7 日内到期", "30 日内到期", "30 日以上", "全部"]
     assert out["initial"]["filter"] is None
+    # 未筛选时「全部」呈已选
+    assert out["initial"]["active"] == ["all"]
 
     gt30 = out["gt30"]
     assert gt30["filter"] == "gt30" and gt30["active"] == ["gt30"]
@@ -130,6 +135,7 @@ def test_maturity_strip_buckets_and_click_filters(tmp_path):
     assert gt30["counts"] == ["4:3,329.07"]
 
     assert out["gt30off"]["filter"] is None and out["gt30off"]["barHidden"] is True
+    assert out["gt30off"]["active"] == ["all"]
 
     d7 = out["d7"]
     assert d7["filter"] == "7" and d7["active"] == ["7"]
@@ -142,4 +148,13 @@ def test_maturity_strip_buckets_and_click_filters(tmp_path):
     assert d30["counts"] == ["4:10,000.00"]
 
     assert out["cleared"]["filter"] is None and out["cleared"]["barHidden"] is True
+    assert out["cleared"]["active"] == ["all"]
+
+    # 点「全部」:显示全部在贷(含无到期时间的 1 笔),与无筛选一致
+    for k in ("all", "allAgain", "gt30ThenAll"):
+        a = out[k]
+        assert a["filter"] is None and a["barHidden"] is True, k
+        assert a["active"] == ["all"], k
+        assert sorted(a["counts"]) == sorted(out["initial"]["counts"]), k
+        assert a["counts"] == ["9:13,379.07"], k
     assert out["emptyGt30"]["empty"] == "暂无 30 日以上到期仓位"

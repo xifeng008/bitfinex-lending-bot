@@ -474,7 +474,7 @@ main { max-width: 600px; margin: 0 auto; padding: 14px var(--pad) 8px; }
 .pos-tabs { flex: 0 0 auto; }
 .pos-tabs .chip span { font-variant-numeric: tabular-nums; opacity: 0.82; margin-left: 2px; font-weight: 600; }
 
-.maturity-strip { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; margin-bottom: 10px; }
+.maturity-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 7px; margin-bottom: 10px; }
 .maturity-strip[hidden] { display: none; }
 .mat-pill {
   display: block; width: 100%; text-align: left;
@@ -493,6 +493,13 @@ main { max-width: 600px; margin: 0 auto; padding: 14px var(--pad) 8px; }
 .mat-amt { margin-top: 3px; font-size: 13px; font-weight: 700; color: var(--text); white-space: nowrap; }
 .mat-pill.soon .mat-amt { color: var(--sand); }
 .mat-sub { margin-top: 1px; font-size: 10.5px; color: var(--muted); }
+@media (max-width: 420px) {
+  .maturity-strip { gap: 4px; }
+  .maturity-strip .mat-pill { padding: 7px 6px; }
+  .maturity-strip .mat-lab { font-size: 10px; }
+  .maturity-strip .mat-amt { font-size: 12px; }
+  .maturity-strip .mat-sub { font-size: 9.5px; }
+}
 
 .pos-filter-bar {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -514,11 +521,12 @@ main { max-width: 600px; margin: 0 auto; padding: 14px var(--pad) 8px; }
 .pos-table th:first-child, .pos-table td:first-child { text-align: left; }
 .th-sort {
   border: 0; background: transparent; color: inherit; font: inherit; padding: 0;
-  display: inline-flex; align-items: center; gap: 3px; transition: color 0.14s ease;
+  display: inline-flex; align-items: center; gap: 3px; cursor: pointer; transition: color 0.14s ease;
 }
 .th-sort:hover { color: var(--text); }
 .th-sort.on { color: var(--mint-bright); }
-.th-sort .sort-ico { font-size: 9px; opacity: 0.7; }
+.th-sort .sort-ico { font-size: 11px; line-height: 1; opacity: 0.9; color: var(--text-soft, var(--muted)); }
+.th-sort.on .sort-ico { opacity: 1; color: var(--mint-bright); }
 .pos-table td { text-align: right; padding: 9px 0 9px 6px; border-top: 1px solid var(--line); font-size: 12.5px; white-space: nowrap; vertical-align: middle; }
 .pos-table tbody tr.pos-row { cursor: pointer; transition: background 0.14s ease; }
 .pos-table tbody tr.pos-row:hover { background: var(--mint-dim); }
