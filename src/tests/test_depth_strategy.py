@@ -97,11 +97,11 @@ def test_depth_targets_differ_by_currency():
 @pytest.mark.parametrize("depth,frr,want", [
     (0.031, 0.028, 0.031),     # 盘口高于 FRR:跟盘口
     (0.021, 0.032, 0.032),     # 盘口短时砸穿:FRR 顶住
-    (0.015, 0.018, 0.020),     # 两者都低于保底:保底
+    (0.015, 0.018, 0.026),     # 两者都低于保底:保底
     (None, 0.030, 0.030),      # 深度缺失
     (0.033, None, 0.033),      # FRR 缺失
-    (None, None, 0.020),       # 都缺失:保底
-    (0.019, None, 0.020),
+    (None, None, 0.026),       # 都缺失:保底
+    (0.019, None, 0.026),
 ])
 def test_dual_anchor_start_rate(depth, frr, want):
     assert dual_anchor_start_rate(depth, frr, USD) == pytest.approx(want)
@@ -125,23 +125,23 @@ def test_step_stops_at_depth_rate():
 
 
 def test_step_never_below_0020_floor():
-    # 模式 B 下限 0.025
-    assert depth_step_target(0.0204, 120, 0.010, USD) == pytest.approx(0.025)
-    assert depth_step_target(0.0200, 5000, 0.010, USD) == pytest.approx(0.025)
-    assert depth_step_target(0.0203, 120, None, USD) == pytest.approx(0.025)
-    # 已低于模式 B 下限的挂单抬回 0.025
-    assert depth_step_target(0.0180, 5, None, USD) == pytest.approx(0.025)
+    # 2026-12-30 起所有挂单保底 0.026
+    assert depth_step_target(0.0204, 120, 0.010, USD) == pytest.approx(0.026)
+    assert depth_step_target(0.0200, 5000, 0.010, USD) == pytest.approx(0.026)
+    assert depth_step_target(0.0203, 120, None, USD) == pytest.approx(0.026)
+    # 已低于保底的挂单抬回 0.026
+    assert depth_step_target(0.0180, 5, None, USD) == pytest.approx(0.026)
 
 
 def test_step_continues_by_time_when_depth_unavailable():
     assert depth_step_target(0.0300, 40, None, USD) == pytest.approx(0.0292)
-    assert depth_step_target(0.0240, 41, None, UST) == pytest.approx(0.025)
+    assert depth_step_target(0.0240, 41, None, UST) == pytest.approx(0.026)
 
 
 def test_no_24h_pause_at_old_floor():
     # 旧规则在 0.026 停 24 小时;新规则只要高于深度价就继续每 40 分钟降
-    assert depth_step_target(0.0260, 40, 0.021, USD) == pytest.approx(0.0252)
-    assert depth_step_target(0.0250, 40, None, USD) == pytest.approx(0.025)
+    assert depth_step_target(0.0260, 40, 0.021, USD) == pytest.approx(0.026)
+    assert depth_step_target(0.0250, 40, None, USD) == pytest.approx(0.026)
 
 
 # ---------------------------------------------------------------- periods
@@ -268,6 +268,8 @@ def _clean(monkeypatch):
         t.clear()
     _BANDS_CACHE.clear()
     bot.LAST_DUST_AT.clear()
+    bot.LADDER_MIGRATED.update({"USD", "UST"})  # 既有用例针对新规则上线后的常态轮次
+    bot.OFFER_CENTER.clear()
     yield
     for t in tables:
         t.clear()
@@ -294,21 +296,21 @@ def test_bot_new_funds_start_at_max_of_depth_and_frr():
     c = FakeClient(book=DEPTH_BOOK_USD, frr=0.00029, available=1000)
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
     # USD 25 万深度:0.028 档即达标 → 深度价 0.028 <= 0.035 → 起挂 0.035;FRR 不再拉高或压低
-    assert _rates(c) == [pytest.approx(0.035)]
-    assert _periods(c) == [30]
+    assert _rates(c) == [pytest.approx(0.034), pytest.approx(0.035), pytest.approx(0.036)]
+    assert _periods(c) == [30, 30, 60]
 
     c2 = FakeClient(book=DEPTH_BOOK_USD, frr=0.00035, available=500)
     run_currency(c2, "USD", dict(USD), dry_run=False, verbose=False)
-    assert _rates(c2) == [pytest.approx(0.035)]
+    assert _rates(c2) == [pytest.approx(0.034), pytest.approx(0.035), pytest.approx(0.036)]
 
 
 def test_bot_new_funds_floor_when_market_low_and_period_2d():
     book = [_row(0.00012, 900000)]
     c = FakeClient(book=book, frr=0.00015, available=500)
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
-    # 深度价 0.012 <= 0.035 → 起挂 0.035
-    assert _rates(c) == [pytest.approx(0.035)]
-    assert _periods(c) == [30]
+    # 深度价 0.012 <= 0.035 → 起挂 0.035,阶梯 0.034 / 0.035 / 0.036
+    assert _rates(c) == [pytest.approx(0.034), pytest.approx(0.035), pytest.approx(0.036)]
+    assert _periods(c) == [30, 30, 60]
 
 
 def test_bot_high_rate_step_not_blocked_by_tolerance_and_uses_120d():
@@ -345,9 +347,9 @@ def test_bot_steps_even_without_fresh_30d_trades_and_when_book_fails():
 
     c2 = FakeClient(offers=[_offer(2, 0.0260, 65, now, period=4)], book_fail=True, trades_empty=True)
     run_currency(c2, "USD", dict(USD), dry_run=False, verbose=False)
-    # 深度价取不到:仍按时间降 0.0008,且穿过旧的 0.026 停顿
-    assert _rates(c2) == [pytest.approx(0.0252)]
-    assert _periods(c2) == [2]
+    # 深度价取不到:仍按时间降价,但 2026-12-30 起保底 0.026,已在 0.026 的挂单不再下降
+    assert c2.cancelled == []
+    assert _rates(c2) == []
 
 
 def test_bot_does_not_step_before_30_minutes():
@@ -422,11 +424,12 @@ def test_bot_ust_uses_100k_and_usd_uses_500k_depth_target():
     book = [_row(0.00025, 50000), _row(0.00028, 60000), _row(0.00033, 500000)]
     c = FakeClient(book=book, frr=0.0001, available=500)
     run_currency(c, "UST", dict(UST), dry_run=False, verbose=False)
-    assert _rates(c) == [pytest.approx(0.035)]  # 累计 11 万 < 门槛,25 万在 0.033 档 <= 0.035 → 0.035
+    LADDER_035 = [pytest.approx(0.034), pytest.approx(0.035), pytest.approx(0.036)]
+    assert _rates(c) == LADDER_035  # 累计 11 万 < 门槛,25 万在 0.033 档 <= 0.035 → 0.035
 
     c2 = FakeClient(book=book, frr=0.0001, available=500)
     run_currency(c2, "USD", dict(USD), dry_run=False, verbose=False)
-    assert _rates(c2) == [pytest.approx(0.035)]  # 累计 11 万 < 门槛,25 万在 0.033 档 <= 0.035 → 0.035
+    assert _rates(c2) == LADDER_035  # 累计 11 万 < 门槛,25 万在 0.033 档 <= 0.035 → 0.035
 
 
 # ---------------------------------------------------------------- FRR cap
@@ -436,7 +439,7 @@ def test_bot_ust_uses_100k_and_usd_uses_500k_depth_target():
     (0.030, 0.0596, 0.045),    # FRR > 0.045 且深度 < 0.045:起挂 0.045
     (0.055, 0.0596, 0.055),    # FRR > 0.045 且深度 > 0.045:按深度 0.055(深度不封顶)
     (0.025, 0.0360, 0.036),    # FRR < 0.045 且深度 < FRR:按 FRR
-    (0.015, 0.0180, 0.020),    # FRR 与深度都 < 0.020:保底
+    (0.015, 0.0180, 0.026),    # FRR 与深度都 < 0.026:保底
     (0.045, 0.0700, 0.045),    # 边界
     (None, 0.0596, 0.045),     # 深度缺失:FRR 仍封顶
     (0.050, None, 0.050),      # FRR 缺失:深度不封顶
@@ -455,15 +458,15 @@ def test_bot_new_funds_respect_frr_cap():
     for ccy, cfg in (("USD", USD), ("UST", UST)):
         c = FakeClient(book=low_book, frr=0.000596, available=500)
         run_currency(c, ccy, dict(cfg), dry_run=False, verbose=False)
-        assert _rates(c) == [pytest.approx(0.035)]  # 深度价 0.030 <= 0.035 → 0.035,FRR 不再起作用
-        assert _periods(c) == [30]
+        assert _rates(c) == [pytest.approx(0.034), pytest.approx(0.035), pytest.approx(0.036)]  # 深度价 0.030 <= 0.035 → 0.035,FRR 不再起作用
+        assert _periods(c) == [30, 30, 60]
 
     high_book = [_row(0.00055, 1_400_000)]  # 深度价 0.055 > 0.045;不足 150 万,不触发模式 A
     for ccy, cfg in (("USD", USD), ("UST", UST)):
         c = FakeClient(book=high_book, frr=0.000596, available=500)
         run_currency(c, ccy, dict(cfg), dry_run=False, verbose=False)
-        assert _rates(c) == [pytest.approx(0.05)]  # 深度价 0.055 > 0.035 → 深度价,但封顶 0.050
+        assert _rates(c) == [pytest.approx(0.049), pytest.approx(0.05), pytest.approx(0.051)]  # 深度价 0.055 > 0.035 → 深度价,但封顶 0.050
 
     c = FakeClient(book=low_book, frr=0.00036, available=500)
     run_currency(c, "UST", dict(UST), dry_run=False, verbose=False)
-    assert _rates(c) == [pytest.approx(0.035)]  # 深度价 0.030 <= 0.035 → 0.035
+    assert _rates(c) == [pytest.approx(0.034), pytest.approx(0.035), pytest.approx(0.036)]  # 深度价 0.030 <= 0.035 → 0.035

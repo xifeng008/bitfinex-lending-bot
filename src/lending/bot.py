@@ -71,6 +71,11 @@ from lending.pricing import (
     ask_depth_target,
     depth_step_target,
     dead_wall_step_target,
+    ladder_rung_index,
+    ladder_rung_rates,
+    ladder_shifted_rate,
+    offer_floor_pct,
+    plan_ladder_offers,
     rate_step_minutes,
     rate_step_pct,
     dual_anchor_start_rate,
@@ -125,6 +130,12 @@ DEAD_WALL_FRONT: dict[str, float] = {}
 # 交易所拒绝收回的未使用贷款 ID → 下次可再试的时间(epoch 秒)
 CLOSE_FAIL_UNTIL: dict[int, float] = {}
 CLOSE_RETRY_SECONDS = 6 * 3600
+# 2026-12-30 新规则上线后,每个币种在本进程内第一次运行时,把已有未成交挂单全部撤掉,
+# 由后面的新资金逻辑按新规则(单笔 <= 1500、保底 0.026%、阶梯)重挂。只做一次;
+# 只撤未成交挂单(auth/w/funding/offer/cancel),不碰已撮合的 loans / credits。
+LADDER_MIGRATED: set[str] = set()
+# 阶梯挂单所属的中心利率 R(内存;进程重启后丢失,届时按当前目标价推断)。
+OFFER_CENTER: dict[int, float] = {}
 DEFAULT_DUST_INTERVAL_MINUTES = 45
 # 可用余额低于此值不触发零头并单(默认 5 UST)。Bitfinex 金额向下取整到 0.01 后,
 # 钱包常残留 0.00x,若门槛为 0 会每 45 分钟撤最新挂单并用 FRR 重挂,把降价进度打回原形。
@@ -510,13 +521,83 @@ def close_unused_loans_below_floor(client: Bitfinex, symbol: str, currency: str,
     return closed
 
 
+def offers_follow_new_rules(offers: list, cfg: dict, center_now: float | None) -> bool:
+    """已有未成交挂单是否已经符合新规则(用于进程重启后不再重复撤单重挂)。
+
+    任一笔 > max_offer_size 或 < 保底 → 不符合。
+    当前策略中心利率 R >= 0.0265 且挂单总额足以支撑三档(>= 3 × 最小单笔)时,
+    所有挂单都必须落在 R 的阶梯档上,且至少出现两个不同的档;否则视为旧规则留下的单档挂单。
+    """
+    max_size = float(cfg.get("max_offer_size", 0) or 0)
+    floor = offer_floor_pct(cfg)
+    rates = []
+    total = 0.0
+    for o in offers:
+        try:
+            amt = abs(float(o[O_AMOUNT] or 0))
+            rate = float(o[O_RATE]) * 100
+        except (TypeError, ValueError, IndexError):
+            return False
+        if max_size and amt > max_size + 0.01:
+            return False
+        if rate < floor - 1e-9:
+            return False
+        rates.append(rate)
+        total += amt
+    if center_now is None:
+        return True
+    center = max(float(center_now), floor)
+    rungs = ladder_rung_rates(center, cfg)
+    min_size = float(cfg.get("min_offer_size", 150))
+    if len(rungs) > 1 and total >= 3 * min_size - 1e-9:
+        if not all(any(abs(r - x) <= 1e-6 for x in rungs) for r in rates):
+            return False
+        distinct = {round(r, 6) for r in rates}
+        if len(distinct) < 2:
+            return False
+    return True
+
+
+def infer_ladder_center(oid: int, rate_now: float, offers: list, cfg: dict) -> float | None:
+    """推断这笔挂单所属阶梯的中心利率 R;它不是阶梯的一部分时返回 None。
+
+    优先用本进程记录的 OFFER_CENTER。进程重启后记录丢失,改为看簿上其它挂单:
+    候选中心 = 自身利率、自身利率 + 0.001、自身利率 - 0.001;候选须 >= 0.0265(才会有阶梯),
+    且自身利率是它的某一档;选能解释最多其它挂单利率的候选,平手时优先自身利率。
+    没有任何其它挂单落在候选的其它档上时,视为单档挂单。
+    """
+    known = OFFER_CENTER.get(oid)
+    if known is not None:
+        if ladder_rung_index(rate_now, known, cfg) is not None and len(ladder_rung_rates(known, cfg)) > 1:
+            return float(known)
+        return None
+    others = []
+    for o in offers:
+        try:
+            if int(o[O_ID]) != oid:
+                others.append(float(o[O_RATE]) * 100)
+        except (TypeError, ValueError, IndexError):
+            continue
+    best = None
+    best_score = 0
+    for cand in (rate_now, rate_now + 0.001, rate_now - 0.001):
+        rungs = ladder_rung_rates(cand, cfg)
+        if len(rungs) <= 1 or ladder_rung_index(rate_now, cand, cfg) is None:
+            continue
+        score = sum(1 for x in others
+                    if abs(x - rate_now) > 1e-6 and any(abs(x - y) <= 1e-6 for y in rungs))
+        if score > best_score:
+            best, best_score = round(cand, 8), score
+    return best
+
+
 def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
                  paused: bool = False, verbose: bool = True) -> None:
     symbol = f"f{currency}"
     now_ms = time.time() * 1000
     offers = client.auth(f"auth/r/funding/offers/{symbol}")
     live_ids = {int(o[O_ID]) for o in offers}
-    for table in (OFFER_BORN, OFFER_MARKET, OFFER_START_RATE, OFFER_IDLE_SINCE, OFFER_AT_FLOOR_SINCE):  # 已成交/已取消的单不必再记
+    for table in (OFFER_BORN, OFFER_MARKET, OFFER_START_RATE, OFFER_IDLE_SINCE, OFFER_AT_FLOOR_SINCE, OFFER_CENTER):  # 已成交/已取消的单不必再记
         for oid in [k for k in table if k not in live_ids]:
             table.pop(oid, None)
 
@@ -531,7 +612,7 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
             f"已成交的放贷会依原本天期(最长 {MAX_PERIOD_DAYS} 天)自然到期回流")
         return
 
-    # 起挂价 = max(min(FRR, frr_cap_pct 0.045%), 累计卖盘深度价, 绝对保底 0.020%)。
+    # 起挂价 = max(min(FRR, frr_cap_pct 0.045%), 累计卖盘深度价, 绝对保底 0.026%)。
     cfg = dict(cfg)
     frr_pct = funding_frr_daily_pct(client, symbol)
     book_raw = fetch_funding_book(client, symbol)
@@ -626,6 +707,32 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
         log(f"{currency}: 目标墙前价已从死墙 {DEAD_WALL_FRONT[currency]:.4f}%/日 变为 {wall_rate_a:.4f}%/日,清除死墙记忆")
         DEAD_WALL_FRONT.pop(currency, None)
 
+    # 新规则一次性重挂:本进程内该币种第一次运行时,撤掉全部已有未成交挂单,资金回到可用余额后按新规则重挂。
+    if currency not in LADDER_MIGRATED:
+        LADDER_MIGRATED.add(currency)
+        if offers and not offers_follow_new_rules(offers, cfg, wall_rate_a if wall is not None else start_rate_now):
+            total_open = sum(abs(float(o[O_AMOUNT] or 0)) for o in offers)
+            log(f"{currency}: 新规则上线,一次性撤掉已有未成交挂单 {len(offers)} 笔(合计 {total_open:.2f}),"
+                f"按新规则重挂(单笔 <= {float(cfg.get('max_offer_size', 1500)):.0f},保底 {offer_floor_pct(cfg):.4f}%/日,阶梯)")
+            for offer in offers:
+                oid = int(offer[O_ID])
+                log(f"{currency}: 新规则重挂,取消挂单 #{oid} — {amount_s(offer)} @ "
+                    f"{float(offer[O_RATE]) * 100:.4f}%/日,{int(offer[O_PERIOD] or 0)} 天")
+                if not dry_run:
+                    client.auth("auth/w/funding/offer/cancel", {"id": oid})
+                    time.sleep(0.5)
+                for table in (OFFER_BORN, OFFER_MARKET, OFFER_START_RATE, OFFER_IDLE_SINCE,
+                              OFFER_AT_FLOOR_SINCE, OFFER_CENTER):
+                    table.pop(oid, None)
+            cancelled_ids = {int(o[O_ID]) for o in offers}
+            if not dry_run:
+                time.sleep(1)
+                got = client.auth(f"auth/r/funding/offers/{symbol}")
+                offers = [o for o in got if int(o[O_ID]) not in cancelled_ids] if isinstance(got, list) else []
+            else:
+                offers = []
+            DEAD_WALL_FRONT.pop(currency, None)
+
     # 已撮合贷款一律不动:已使用 credits 与未使用 loans 都不收回(recall_unused_loans 默认 false)。
     close_unused_loans_below_floor(client, symbol, currency, cfg, dry_run, depth_rate=depth_rate)
 
@@ -669,6 +776,7 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
     tol = float(cfg.get("reprice_tolerance_pct", 0.5)) / 100
     normal_floor = float(cfg.get("min_daily_rate_pct", 0.0))
     repriced: set[int] = set()
+    ladder_rebuild_ids: set[int] = set()
     for offer in offers:
         oid = int(offer[O_ID])
         rate_now = float(offer[O_RATE]) * 100
@@ -724,8 +832,11 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
         wall_age_min = max(0.0, (now_ms - created_ms) / 60_000)
         mode_a_retarget = False
         dead_wall_step = None  # "timeout"=刚超时立即降;"continue"=死墙降价途中
+        # 阶梯:这笔挂单若是「以当前墙前价为中心」的某一档,视同守在墙前。
+        on_wall_ladder = (wall is not None and wall_rate_a is not None
+                          and ladder_rung_index(rate_now, float(wall_rate_a), cfg) is not None)
         if wall is not None and wall_rate_a is not None:
-            if abs(rate_now - wall_rate_a) <= 1e-6:
+            if on_wall_ladder or abs(rate_now - wall_rate_a) <= 1e-6:
                 if not wall_hold_timed_out(wall_age_min, cfg):
                     if verbose:
                         log(f"{currency}: 挂单 #{oid} {amount_s(offer)} @ {rate_now:.4f}%/日 守在大墙前(模式 A),"
@@ -747,16 +858,36 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
                             f"{rate_step_pct(cfg):.4f}%,只以保底为下限)")
                 elif rescan > 0 and wall_age_min + 1e-9 >= rescan:
                     mode_a_retarget = True
+        ladder_center = None  # 这笔挂单所属阶梯的中心利率;None 表示按单档处理
+        rebuild_ladder = False
         if mode_a_retarget:
             target = float(wall_rate_a)
+            rebuild_ladder = True
         elif dead_wall_step is not None:
-            target = dead_wall_step_target(rate_now, step_age_min, cfg,
-                                           immediate=(dead_wall_step == "timeout"))
+            if dead_wall_step == "timeout" and on_wall_ladder:
+                ladder_center = float(wall_rate_a)
+            else:
+                ladder_center = infer_ladder_center(oid, rate_now, offers, cfg)
+            base = ladder_center if ladder_center is not None else rate_now
+            new_center = dead_wall_step_target(base, step_age_min, cfg,
+                                               immediate=(dead_wall_step == "timeout"))
+            if ladder_center is not None:
+                target = ladder_shifted_rate(rate_now, ladder_center, new_center, cfg)
+            else:
+                target = new_center
         else:
-            target = depth_step_target(rate_now, step_age_min, depth_rate, cfg)
+            ladder_center = infer_ladder_center(oid, rate_now, offers, cfg)
+            base = ladder_center if ladder_center is not None else rate_now
+            new_center = depth_step_target(base, step_age_min, depth_rate, cfg)
+            if ladder_center is not None:
+                target = ladder_shifted_rate(rate_now, ladder_center, new_center, cfg)
+            else:
+                target = new_center
         # 天期只由挂单利率决定,旧的「改挂短/长天期市场」不再单独触发撤单重挂,
         # 否则会在利率不变时反复撤单并把 40 分钟降价计时清零。
-        if abs(target - rate_now) <= 1e-9:
+        if abs(target - rate_now) <= 1e-9 and not rebuild_ladder:
+            if ladder_center is not None and oid not in OFFER_CENTER:
+                OFFER_CENTER[oid] = ladder_center
             continue
         # 利率确实要变时直接重挂,不受 reprice_tolerance_pct 相对容差压制
         # (高利率下 0.0008 的降幅可能小于 0.5% 相对容差)。
@@ -783,15 +914,23 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
         if not dry_run:
             client.auth("auth/w/funding/offer/cancel", {"id": oid})
             time.sleep(1)  # 等取消后的资金回到可用余额
-            if amount >= float(cfg.get("min_offer_size", 150)):
-                submit_offer(client, symbol, amount, target, period, dry_run,
-                             born_ms=new_born, market=market, start_rate=new_start,
-                             idle_ms=new_idle, floor_ms=new_floor)
+            if amount >= float(cfg.get("min_offer_size", 150)) and not rebuild_ladder:
+                new_id = submit_offer(client, symbol, amount, target, period, dry_run,
+                                      born_ms=new_born, market=market, start_rate=new_start,
+                                      idle_ms=new_idle, floor_ms=new_floor)
+                if new_id is not None and ladder_center is not None:
+                    shifted_center = max(float(new_center), offer_floor_pct(cfg))
+                    if len(ladder_rung_rates(shifted_center, cfg)) > 1:
+                        OFFER_CENTER[new_id] = shifted_center
+        if rebuild_ladder:
+            # 重新对齐到墙前价 / 改成阶梯:撤单后资金回到可用余额,由下面的新资金逻辑按阶梯重挂
+            ladder_rebuild_ids.add(oid)
         OFFER_BORN.pop(oid, None)
         OFFER_MARKET.pop(oid, None)
         OFFER_START_RATE.pop(oid, None)
         OFFER_IDLE_SINCE.pop(oid, None)
         OFFER_AT_FLOOR_SINCE.pop(oid, None)
+        OFFER_CENTER.pop(oid, None)
         repriced.add(oid)
 
     # 2. 可用资金;零头不足最小额时,偶尔撤回最新一笔挂单并入。
@@ -847,6 +986,7 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
         OFFER_START_RATE.pop(yid, None)
         OFFER_IDLE_SINCE.pop(yid, None)
         OFFER_AT_FLOOR_SINCE.pop(yid, None)
+        OFFER_CENTER.pop(yid, None)
         LAST_DUST_AT[currency] = now
     elif dust_candidate:
         wait_m = max(0.0, (dust_interval - (now - LAST_DUST_AT.get(currency, 0.0))) / 60.0)
@@ -903,34 +1043,45 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
                          wall_rate_a if wall is not None else None))
 
     plan: list[tuple[float, float, int, int, str]] = []
+    plan_centers: list[float | None] = []
     for part_amount, label, fixed_rate in portions:
-        for amount, rate_pct, period, market in plan_new_offers(
-                part_amount, bands or {REFERENCE_PERIOD_DAYS: [dest]}, spike, cfg,
-                clearing_by_market=plan_clearing):
-            if fixed_rate is not None:
-                rate_pct = float(fixed_rate)
-                period = pick_period(rate_pct, market, spike, cfg)
-            plan.append((amount, rate_pct, period, market, label))
+        base_plan = plan_new_offers(
+            part_amount, bands or {REFERENCE_PERIOD_DAYS: [dest]}, spike, cfg,
+            clearing_by_market=plan_clearing)
+        if not base_plan:
+            continue
+        market0 = base_plan[0][3]
+        center = float(fixed_rate) if fixed_rate is not None else float(base_plan[0][1])
+        center = max(center, offer_floor_pct(cfg))
+        # 零头并单:沿用被撤挂单当时的利率,按单档挂回,不重新展开阶梯(避免把某一档挪成新的中心)
+        if inherit_rate is not None:
+            rate_keep = max(float(inherit_rate), offer_floor_pct(cfg))
+            for amount in split_amount(part_amount, cfg):
+                plan.append((amount, rate_keep, pick_period(rate_keep, market0, spike, cfg), market0, label))
+                plan_centers.append(None)
+            continue
+        rungs = ladder_rung_rates(center, cfg)
+        for amount, rate_pct in plan_ladder_offers(part_amount, center, cfg):
+            plan.append((amount, rate_pct, pick_period(rate_pct, market0, spike, cfg), market0, label))
+            plan_centers.append(center if len(rungs) > 1 else None)
     log(f"{currency}: 可挂出资金 {available:.2f},拆成 {len(plan)} 笔")
     for i, (amount, rate_pct, period, market, label) in enumerate(plan):
+        center_i = plan_centers[i] if i < len(plan_centers) else None
         born = inherit_born if i == 0 and inherit_born is not None else None
         mkt = inherit_market if born is not None and inherit_market else market
         start = inherit_start if i == 0 and inherit_start is not None else rate_pct
         idle = inherit_idle if i == 0 and inherit_idle is not None else None
         floor = inherit_floor if i == 0 and inherit_floor is not None else None
-        # 零头并单的第一笔:沿用被撤单的已衰减利率,绝不跳回 FRR;天期按该利率重算。
-        if i == 0 and inherit_rate is not None:
-            # 并单就是为了保留降价进度:提交利率用被撤单当时的已衰减利率,绝不跳回 FRR
-            rate_pct = float(inherit_rate)
-            period = pick_period(rate_pct, mkt or market, spike, cfg)
-            if start is None:
-                start = rate_pct
+        if inherit_rate is not None and start is None:
+            start = rate_pct
         log(f"{currency}: 挂单 {amount:.2f} @ {rate_pct:.4f}%/日 (APR {rate_pct * 365:.1f}%),"
             f"{period} 天(依 {mkt} 天期市场定价)[{label}]"
             + ("(继承并单前年龄与利率)" if born is not None else ""))
-        submit_offer(client, symbol, amount, rate_pct, period, dry_run,
-                     born_ms=born, market=mkt, start_rate=start, idle_ms=idle,
-                     floor_ms=floor)
+        new_id = submit_offer(client, symbol, amount, rate_pct, period, dry_run,
+                              born_ms=born, market=mkt, start_rate=start, idle_ms=idle,
+                              floor_ms=floor)
+        if new_id is not None and center_i is not None:
+            OFFER_CENTER[new_id] = float(center_i)
 
 
 # ----------------------------------------------------------------------------

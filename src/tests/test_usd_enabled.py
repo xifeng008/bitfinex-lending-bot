@@ -34,12 +34,12 @@ def test_usd_and_ust_independent_configs_with_new_strategy():
         assert c["rate_step_pct"] == 0.0008
         assert c["rate_step_minutes"] == 30
         assert c["frr_cap_pct"] == 0.045
-        assert c["min_daily_rate_pct"] == 0.020
-        assert c["absolute_min_daily_rate_pct"] == 0.020
+        assert c["min_daily_rate_pct"] == 0.026
+        assert c["absolute_min_daily_rate_pct"] == 0.026
         assert c["floor_hold_minutes"] == 0
         assert c["max_period_days"] == 120
         assert c["unused_recall_spread_pct"] == 0.002
-        assert c["max_offer_size"] == 2000
+        assert c["max_offer_size"] == 1500
         assert c["min_offer_size"] == 150
         assert c["num_ladder_steps"] == 1
         assert c["consolidate_dust"] is True

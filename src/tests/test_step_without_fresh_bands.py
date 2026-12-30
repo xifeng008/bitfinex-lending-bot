@@ -89,6 +89,8 @@ def _clean(monkeypatch):
         t.clear()
     _BANDS_CACHE.clear()
     bot.LAST_DUST_AT.clear()
+    bot.LADDER_MIGRATED.update({"USD", "UST"})  # 既有用例针对新规则上线后的常态轮次
+    bot.OFFER_CENTER.clear()
     yield
     for t in (OFFER_BORN, OFFER_MARKET, OFFER_START_RATE, OFFER_IDLE_SINCE, OFFER_AT_FLOOR_SINCE):
         t.clear()
@@ -149,18 +151,18 @@ def test_floor_020_is_respected_when_not_fresh(mode):
     now_ms = time.time() * 1000
     client = _prepare(mode, [_offer(1, 0.0204, 130, now_ms, period=2)])
     _run(client)
-    assert _submitted_rates(client) == [pytest.approx(0.025, abs=1e-9)]
-    assert int(client.submitted[0]["period"]) == 2
+    assert _submitted_rates(client) == [pytest.approx(0.026, abs=1e-9)]
+    assert int(client.submitted[0]["period"]) == 4
 
 
 @pytest.mark.parametrize("mode", ["cached", "none"])
 def test_at_floor_020_never_drops_lower_even_after_24h(mode):
     now_ms = time.time() * 1000
-    # 模式 B 下限 0.025:0.020 的模式 B 挂单抬回 0.025,之后不再低于 0.025
+    # 保底 0.026:0.020 的挂单抬回 0.026,之后不再低于 0.026
     client = _prepare(mode, [_offer(1, 0.020, 25 * 60, now_ms, period=2)])
     _run(client)
-    assert _submitted_rates(client) == [pytest.approx(0.025, abs=1e-9)]
-    client2 = _prepare(mode, [_offer(2, 0.025, 60 * 60, now_ms, period=2)])
+    assert _submitted_rates(client) == [pytest.approx(0.026, abs=1e-9)]
+    client2 = _prepare(mode, [_offer(2, 0.026, 60 * 60, now_ms, period=4)])
     _run(client2)
     assert client2.cancelled == []
     assert client2.submitted == []
@@ -192,9 +194,10 @@ def test_new_funds_still_start_at_frr_when_not_fresh(mode):
         else orig(path, body))))(client.auth)
     _run(client)
     rates = _submitted_rates(client)
-    assert len(rates) == 6
-    # 模式 B 起挂不再跟 FRR:深度价低或取不到时起挂 0.035
-    assert all(r == pytest.approx(0.035, abs=1e-7) for r in rates)
+    assert len(rates) == 9  # 11072.88 按单笔 1500 拆成 8 份,再按阶梯三档
+    assert all(float(s["amount"]) <= 1500 for s in client.submitted)
+    # 模式 B 起挂不再跟 FRR:深度价低或取不到时起挂 0.035,阶梯 0.034 / 0.035 / 0.036
+    assert all(any(r == pytest.approx(x, abs=1e-7) for x in (0.034, 0.035, 0.036)) for r in rates)
 
 
 @pytest.mark.parametrize("mode", ["cached", "none"])

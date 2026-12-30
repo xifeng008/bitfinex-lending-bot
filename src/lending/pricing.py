@@ -608,7 +608,7 @@ def should_close_unused_loan(used: bool, rate_pct: float, floor_pct: float) -> b
 # ----------------------------------------------------------------------------
 # 2026-12-25 策略:累计卖盘深度参考价 + FRR(封顶 0.045%)双锚起挂 + 每 40 分钟 0.0008 降价(到深度价停)
 # ----------------------------------------------------------------------------
-DEFAULT_ABSOLUTE_FLOOR_PCT = 0.020
+DEFAULT_ABSOLUTE_FLOOR_PCT = 0.026  # 2026-12-30 用户规则:所有挂单保底 0.026%/日
 DEFAULT_UNUSED_RECALL_SPREAD_PCT = 0.002
 DEFAULT_FRR_CAP_PCT = 0.045  # 起挂时 FRR 的上限(日利率%);深度价不受此上限
 
@@ -722,7 +722,7 @@ def depth_step_target(current_rate: float, age_minutes: float, depth_rate: float
     - 满 rate_step_minutes 后无条件降到 max(当前 - step, 模式 B 下限 0.025%),不夹实时深度参考价。
     - depth_rate 参数保留以兼容既有调用,不再参与降价。
     """
-    # 模式 B 降价不再夹实时深度参考价:每满 rate_step_minutes 无条件降一档,只以模式 B 下限 0.025% 为底。
+    # 模式 B 降价不再夹实时深度参考价:每满 rate_step_minutes 无条件降一档,只以保底 0.026% 为底。
     floor = mode_b_floor_pct(cfg)
     cur = float(current_rate)
     if cur < floor - 1e-12:
@@ -975,12 +975,12 @@ def split_sniper_main(available: float, total_capital: float, non_wall_open_amou
 DEFAULT_MODE_B_LOW_DEPTH_THRESHOLD_PCT = 0.033
 DEFAULT_MODE_B_LOW_DEPTH_START_PCT = 0.033
 DEFAULT_MODE_B_DEPTH_UNDERCUT_PCT = 0.001
-DEFAULT_MODE_B_MIN_DAILY_RATE_PCT = 0.025
+DEFAULT_MODE_B_MIN_DAILY_RATE_PCT = 0.026  # 2026-12-30 起与全局保底一致 0.026%/日
 DEFAULT_MODE_B_MAX_START_RATE_PCT = 0.05  # 模式 B 起挂价上限
 
 
 def mode_b_floor_pct(cfg: dict) -> float:
-    """模式 B 专用下限(默认 0.025%);不低于全局绝对保底。模式 A 与死墙降价仍用全局 0.020%。"""
+    """模式 B 下限(默认 0.026%);不低于全局绝对保底 0.026%。"""
     return max(_cfg_float(cfg, "mode_b_min_daily_rate_pct", DEFAULT_MODE_B_MIN_DAILY_RATE_PCT), absolute_floor_pct(cfg))
 
 
@@ -1030,7 +1030,7 @@ def ask_cumulative_amount(book: list) -> float:
 
 def dead_wall_step_target(current_rate: float, age_minutes: float, cfg: dict,
                           immediate: bool = False) -> float:
-    """死墙超时后的降价:从当前挂单利率直接降,只以绝对保底 0.020% 为下限,不夹到深度参考价。
+    """死墙超时后的降价:从当前挂单利率直接降,只以绝对保底 0.026% 为下限,不夹到深度参考价。
 
     - immediate=True(刚满 wall_hold_max_minutes 超时的那一轮):立即降一档 rate_step_pct。
     - 之后:在当前利率上挂满 rate_step_minutes 才再降一档。
@@ -1043,3 +1043,113 @@ def dead_wall_step_target(current_rate: float, age_minutes: float, cfg: dict,
     if not immediate and age_minutes + 1e-9 < rate_step_minutes(cfg):
         return cur
     return max(cur - rate_step_pct(cfg), floor)
+
+
+# ----------------------------------------------------------------------------
+# 2026-12-30 用户规则:单笔上限 1500;所有挂单保底 0.026%/日;
+# 策略利率 R >= 0.0265%/日 时按 R-0.001 / R / R+0.001 三档阶梯挂单(下沿不低于 0.026)。
+# ----------------------------------------------------------------------------
+LADDER_TRIGGER_RATE_PCT = 0.0265  # R >= 此值(含)才用三档阶梯
+LADDER_OFFSET_PCT = 0.001        # 阶梯上下各偏 0.001%/日
+OFFER_RATE_TOL_PCT = 1e-6
+
+
+def offer_floor_pct(cfg: dict) -> float:
+    """所有挂单的统一保底:全局保底与模式 B 下限取较高者(配置均为 0.026)。"""
+    return max(absolute_floor_pct(cfg), mode_b_floor_pct(cfg))
+
+
+def ladder_enabled_for(center_rate: float, cfg: dict) -> bool:
+    return float(center_rate) + 1e-9 >= LADDER_TRIGGER_RATE_PCT
+
+
+def ladder_rung_rates(center_rate: float, cfg: dict) -> list[float]:
+    """中心利率 R 对应的挂单利率列表(低 → 高)。
+
+    R 先抬到保底。R < 0.0265 时只有一档 [R];R >= 0.0265 时为
+    [max(R-0.001, 保底), R, R+0.001],重复的档合并。
+    """
+    floor = offer_floor_pct(cfg)
+    r = max(float(center_rate), floor)
+    if not ladder_enabled_for(r, cfg):
+        return [round(r, 8)]
+    out: list[float] = []
+    for x in (max(r - LADDER_OFFSET_PCT, floor), r, r + LADDER_OFFSET_PCT):
+        x = round(max(x, floor), 8)
+        if not any(abs(x - y) <= 1e-9 for y in out):
+            out.append(x)
+    return sorted(out)
+
+
+def ladder_rung_index(offer_rate: float, center_rate: float, cfg: dict) -> int | None:
+    """挂单利率是否是中心利率 R 的阶梯档之一;是则返回档位序号,否则 None。"""
+    for i, x in enumerate(ladder_rung_rates(center_rate, cfg)):
+        if abs(float(offer_rate) - x) <= OFFER_RATE_TOL_PCT:
+            return i
+    return None
+
+
+def ladder_shifted_rate(offer_rate: float, old_center: float, new_center: float, cfg: dict) -> float:
+    """阶梯整体平移:保持该档相对中心的位置,把中心从 old_center 移到 new_center。
+
+    平移后若新中心 < 0.0265(不再用阶梯),所有档都落到新中心;结果不低于保底。
+    """
+    floor = offer_floor_pct(cfg)
+    new_c = max(float(new_center), floor)
+    idx = ladder_rung_index(offer_rate, old_center, cfg)
+    old_rungs = ladder_rung_rates(old_center, cfg)
+    if idx is None or not ladder_enabled_for(new_c, cfg):
+        return round(new_c, 8)
+    new_rungs = ladder_rung_rates(new_c, cfg)
+    if len(old_rungs) == len(new_rungs):
+        return new_rungs[idx]
+    # 档数不同(下沿被保底抬起合并)时按相对偏移平移
+    offset = float(offer_rate) - float(old_center)
+    return round(max(new_c + offset, floor), 8)
+
+
+def _split_cents(total_cents: int, n: int) -> list[int]:
+    base, rem = divmod(total_cents, n)
+    return [base + (1 if i < rem else 0) for i in range(n)]
+
+
+def plan_ladder_offers(available: float, center_rate: float, cfg: dict) -> list[tuple[float, float]]:
+    """把可用资金按阶梯拆成 [(金额, 日利率%), ...](低利率档在前)。
+
+    - 每笔 <= max_offer_size(1500),>= min_offer_size(150);金额按分计,余下不足 0.01 的零头留在钱包。
+    - R < 0.0265:单一利率,按 max_offer_size 均分。
+    - R >= 0.0265:资金在三档之间尽量均分。资金不够三笔各 >= 150 时减少档数:
+      只够两笔时保留中心档与下档(R-0.001),只够一笔时只挂中心档。
+    - 某一档分到的金额 > max_offer_size 时,该档再均分成多笔。
+    """
+    min_size = float(cfg.get("min_offer_size", 150))
+    max_size = float(cfg.get("max_offer_size", 0)) or None
+    if available + 1e-9 < min_size:
+        return []
+    total_cents = int(math.floor(available * 100 + 1e-6))
+    min_cents = int(math.ceil(min_size * 100 - 1e-6))
+    rungs = ladder_rung_rates(center_rate, cfg)
+    k = len(rungs)
+    if k == 3:
+        fit = total_cents // max(1, min_cents)
+        if fit < 3:
+            # 中心档优先,其次下档
+            center = max(float(center_rate), offer_floor_pct(cfg))
+            lower = rungs[0]
+            if fit >= 2 and abs(lower - center) > 1e-9:
+                rungs = sorted([lower, round(center, 8)])
+            else:
+                rungs = [round(center, 8)]
+        k = len(rungs)
+    shares = _split_cents(total_cents, k)
+    out: list[tuple[float, float]] = []
+    for rate, cents in zip(rungs, shares):
+        if max_size:
+            n = max(1, math.ceil(cents / (max_size * 100) - 1e-9))
+        else:
+            n = 1
+        n = max(1, min(n, cents // max(1, min_cents)))
+        for c in _split_cents(cents, n):
+            if c >= min_cents:
+                out.append((c / 100, rate))
+    return out
