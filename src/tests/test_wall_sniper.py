@@ -703,7 +703,7 @@ def test_dead_wall_timeout_at_60_then_no_bounce_back_after_15_minutes():
     c.offers = [_offer(nid, 0.0254, 41, time.time() * 1000, period=3)]
     OFFER_BORN.clear(); OFFER_START_RATE.clear()
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
-    # 两段式保底:0.0254 在 [0.021, 0.026) 内,不再抬回 0.026;在当前利率只挂了 41 分钟(< 60),保持不动
+    # 两段式保底:0.0254 在 [0.022, 0.026) 内,不再抬回 0.026;在当前利率只挂了 41 分钟(< 60),保持不动
     assert c.cancelled == [] and c.submitted == []
     assert [round(float(o[14]) * 100, 7) for o in c.offers] == [pytest.approx(0.0254)]
 
@@ -1084,7 +1084,7 @@ def test_1755_config_values():
         assert c["mode_b_low_depth_start_pct"] == 0.035
         assert c["mode_b_depth_undercut_pct"] == 0.0
         assert c["mode_b_min_daily_rate_pct"] == 0.026
-        assert c["min_daily_rate_pct"] == 0.026 and c["absolute_min_daily_rate_pct"] == 0.021
+        assert c["min_daily_rate_pct"] == 0.026 and c["absolute_min_daily_rate_pct"] == 0.022
         assert c["max_offer_size"] == 1500
     assert USD["wall_base_amount"] == 800000 and UST["wall_base_amount"] == 400000
     assert USD["wall_confirm_amount"] == 250000 and UST["wall_confirm_amount"] == 250000

@@ -1157,7 +1157,7 @@ def plan_ladder_offers(available: float, center_rate: float, cfg: dict) -> list[
 # 2026-12-30 用户规则:两段式保底。
 # 正常保底 min_daily_rate_pct(0.026%)。挂单在 0.026% 上挂满 floor_hold_minutes(180 分钟)
 # 仍未成交,降 floor_step_pct(0.001%) 到 0.025%;之后低于 0.026% 的挂单在当前利率上
-# 每挂满 floor_step_minutes(60 分钟)再降 0.001%,最低到 absolute_min_daily_rate_pct(0.021%)。
+# 每挂满 floor_step_minutes(60 分钟)再降 0.001%,最低到 absolute_min_daily_rate_pct(0.022%)。
 # 注意 absolute_floor_pct() 取 min 与 absolute 的较高者,仍是正常保底 0.026%,不受影响。
 # ----------------------------------------------------------------------------
 DEFAULT_FLOOR_STEP_PCT = 0.001

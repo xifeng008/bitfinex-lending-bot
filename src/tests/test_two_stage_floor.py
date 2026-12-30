@@ -1,4 +1,4 @@
-"""2026-12-30 两段式保底:0.026% 挂满 180 分钟降到 0.025%,之后每 60 分钟降 0.001%,最低 0.021%;防回弹。"""
+"""2026-12-30 两段式保底:0.026% 挂满 180 分钟降到 0.025%,之后每 60 分钟降 0.001%,最低 0.022%;防回弹。"""
 from __future__ import annotations
 
 import json
@@ -51,13 +51,13 @@ def test_config_two_stage_floor_keys():
     for c in (USD, UST):
         assert c["min_daily_rate_pct"] == 0.026
         assert c["mode_b_min_daily_rate_pct"] == 0.026
-        assert c["absolute_min_daily_rate_pct"] == 0.021
+        assert c["absolute_min_daily_rate_pct"] == 0.022
         assert c["floor_hold_minutes"] == 180
         assert c["floor_step_pct"] == 0.001
         assert c["floor_step_minutes"] == 60
         assert c["max_offer_size"] == 1500 and c["min_offer_size"] == 150
         assert c["recall_unused_loans"] is False
-        assert hard_floor_pct(c) == pytest.approx(0.021)
+        assert hard_floor_pct(c) == pytest.approx(0.022)
 
 
 def test_helper_schedule():
@@ -65,7 +65,7 @@ def test_helper_schedule():
     assert floor_break_next_rate(0.026, 180, USD) == pytest.approx(0.025)
     assert floor_break_next_rate(0.025, 59, USD) is None
     assert floor_break_next_rate(0.025, 60, USD) == pytest.approx(0.024)
-    assert floor_break_next_rate(0.021, 600, USD) is None
+    assert floor_break_next_rate(0.022, 600, USD) is None
     assert floor_break_next_rate(0.027, 600, USD) is None
     assert floor_break_next_rate(0.020, 600, USD) is None
 
@@ -90,8 +90,8 @@ def test_at_floor_180_steps_to_025_single_2d(currency, book):
 
 
 @pytest.mark.parametrize("book", [WALL_AT_FLOOR, NO_WALL])
-def test_below_floor_hourly_steps_down_to_021(book):
-    for rate, nxt in [(0.025, 0.024), (0.024, 0.023), (0.023, 0.022), (0.022, 0.021)]:
+def test_below_floor_hourly_steps_down_to_022(book):
+    for rate, nxt in [(0.025, 0.024), (0.024, 0.023), (0.023, 0.022)]:
         c = _run(rate, 59, book)
         assert c.cancelled == [], rate
         assert _live(c) == [pytest.approx(rate)]
@@ -99,19 +99,19 @@ def test_below_floor_hourly_steps_down_to_021(book):
         assert c.cancelled == [1], rate
         assert _live(c) == [pytest.approx(nxt)]
         assert int(c.submitted[0]["period"]) == 2
-    # 已在 0.021:不再降
-    c = _run(0.021, 600, book)
-    assert c.cancelled == [] and _live(c) == [pytest.approx(0.021)]
+    # 已在 0.022:不再降
+    c = _run(0.022, 600, book)
+    assert c.cancelled == [] and _live(c) == [pytest.approx(0.022)]
 
 
-@pytest.mark.parametrize("rate", [0.025, 0.024, 0.021])
+@pytest.mark.parametrize("rate", [0.025, 0.024, 0.022])
 def test_no_bounce_when_mode_a_wall_front_still_at_floor(rate):
     # 挂了 30 分钟 >= 10 分钟重扫,但墙前价仍是 0.026 → 不抬回
     c = _run(rate, 30, WALL_AT_FLOOR)
     assert c.cancelled == [] and _live(c) == [pytest.approx(rate)]
 
 
-@pytest.mark.parametrize("rate", [0.025, 0.024, 0.021])
+@pytest.mark.parametrize("rate", [0.025, 0.024, 0.022])
 def test_no_bounce_in_mode_b(rate):
     c = _run(rate, 45, NO_WALL)
     assert c.cancelled == [] and _live(c) == [pytest.approx(rate)]
@@ -134,7 +134,7 @@ def test_realign_up_when_mode_a_wall_front_above_floor(rate):
     assert live == [pytest.approx(0.026), pytest.approx(0.027), pytest.approx(0.028)]
 
 
-@pytest.mark.parametrize("rate", [0.025, 0.024, 0.021])
+@pytest.mark.parametrize("rate", [0.025, 0.024, 0.022])
 def test_restart_migration_keeps_valid_floor_break_offer(rate):
     for book in (WALL_AT_FLOOR, NO_WALL, WALL_RECOVERED):
         bot.LADDER_MIGRATED.clear()
@@ -153,8 +153,9 @@ def test_restart_migration_still_replaces_below_hard_floor_or_oversize():
     assert all(float(s["amount"]) <= 1500 for s in c.submitted)
 
 
-def test_below_hard_floor_offer_is_lifted_to_normal_floor():
-    c = _run(0.020, 30, NO_WALL)
+@pytest.mark.parametrize("rate", [0.020, 0.021])
+def test_below_hard_floor_offer_is_lifted_to_normal_floor(rate):
+    c = _run(rate, 30, NO_WALL)
     assert _live(c) == [pytest.approx(0.026)]
 
 

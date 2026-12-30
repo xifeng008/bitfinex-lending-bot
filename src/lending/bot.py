@@ -533,7 +533,7 @@ def offers_follow_new_rules(offers: list, cfg: dict, center_now: float | None) -
     """
     max_size = float(cfg.get("max_offer_size", 0) or 0)
     floor = offer_floor_pct(cfg)
-    # 两段式保底:合法降到 [绝对下限 0.021%, 正常保底 0.026%) 的挂单不算「低于保底」,重启时不撤。
+    # 两段式保底:合法降到 [绝对下限 0.022%, 正常保底 0.026%) 的挂单不算「低于保底」,重启时不撤。
     low = hard_floor_pct(cfg) if floor_break_enabled(cfg) else floor
     rates = []
     total = 0.0
@@ -897,11 +897,11 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
                 target = ladder_shifted_rate(rate_now, ladder_center, new_center, cfg)
             else:
                 target = new_center
-        # 两段式保底(正常保底 0.026% → 绝对下限 0.021%)。
+        # 两段式保底(正常保底 0.026% → 绝对下限 0.022%)。
         # 计时用交易所创建时间 wall_age_min =「在当前利率上挂了多久」,跨长跑重启不丢。
         if floor_break_enabled(cfg):
             hard = hard_floor_pct(cfg)
-            # 低于绝对下限 0.021% 的挂单不属于两段式区间,仍按原逻辑抬回正常保底 0.026%
+            # 低于绝对下限 0.022% 的挂单不属于两段式区间,仍按原逻辑抬回正常保底 0.026%
             if hard - 1e-9 <= rate_now <= normal_floor + 1e-9:
                 recovered = (mode_a_retarget and wall_rate_a is not None
                              and float(wall_rate_a) > normal_floor + 1e-9)
