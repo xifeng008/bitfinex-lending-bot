@@ -152,7 +152,7 @@ def test_floor_020_is_respected_when_not_fresh(mode):
     client = _prepare(mode, [_offer(1, 0.0204, 130, now_ms, period=2)])
     _run(client)
     assert _submitted_rates(client) == [pytest.approx(0.026, abs=1e-9)]
-    assert int(client.submitted[0]["period"]) == 4
+    assert int(client.submitted[0]["period"]) == 2
 
 
 @pytest.mark.parametrize("mode", ["cached", "none"])

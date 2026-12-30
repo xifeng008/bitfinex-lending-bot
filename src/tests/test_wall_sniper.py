@@ -405,7 +405,7 @@ def test_full_main_position_all_new_funds_go_to_wall_front():
         assert sum(a for a, _, _ in subs) == pytest.approx(available)
         assert sorted({round(r, 6) for _, r, _ in subs}) == [pytest.approx(0.026), pytest.approx(0.027), pytest.approx(0.028)]
         assert all(a <= 1500 for a, _, _ in subs)
-        assert all(p == 4 for _, _, p in subs)
+        assert all(p == 2 for _, _, p in subs)
 
 
 def test_ust_full_main_position_uses_ust_wall():
@@ -646,7 +646,7 @@ def test_rescan_reanchors_up_when_wall_moves_up_after_15_minutes():
     c = FakeClient(offers=[_offer(1, 0.0270, 16, now, period=3)], book=MOVED_UP, frr=0.00036)
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
     assert c.cancelled == [1]
-    assert _submitted(c) == [(166.67, pytest.approx(0.0280), 4), (166.67, pytest.approx(0.0290), 4), (166.66, pytest.approx(0.0300), 30)]
+    assert _submitted(c) == [(166.67, pytest.approx(0.0280), 2), (166.67, pytest.approx(0.0290), 2), (166.66, pytest.approx(0.0300), 30)]
 
 
 def test_rescan_reanchors_down_when_wall_moves_down_after_15_minutes():
@@ -655,7 +655,7 @@ def test_rescan_reanchors_down_when_wall_moves_down_after_15_minutes():
     c = FakeClient(offers=[_offer(1, 0.0270, 16, now, period=3)], book=MOVED_DOWN, frr=0.00036)
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
     assert c.cancelled == [1]
-    assert _submitted(c) == [(500.0, pytest.approx(0.0260), 4)]  # 墙前 0.025 被保底 0.026 抬起,单档
+    assert _submitted(c) == [(500.0, pytest.approx(0.0260), 2)]  # 墙前 0.025 被保底 0.026 抬起,单档
 
 
 def test_offer_under_10_minutes_not_churned_when_wall_shifts():
@@ -736,8 +736,8 @@ def test_dead_wall_memory_cleared_when_mode_a_has_no_target():
 def test_new_period_tiers():
     from lending.pricing import period_for_rate
     assert period_for_rate(0.0259) == 2
-    assert period_for_rate(0.0260) == 4
-    assert period_for_rate(0.0299) == 4
+    assert period_for_rate(0.0260) == 2
+    assert period_for_rate(0.0299) == 2
     assert period_for_rate(0.0300) == 30
     assert period_for_rate(0.0359) == 30
     assert period_for_rate(0.0360) == 60
@@ -1028,12 +1028,12 @@ def test_dead_wall_followup_steps_every_30_minutes_without_bounce_or_depth_clamp
     c.offers = [_offer(nid, 0.0372, 31, time.time() * 1000)]
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
     assert _live_rates(c) == [pytest.approx(0.0364)]
-    # 继续降到跨过 0.030 档,天期按新利率重算(0.0297 → 4 天)
+    # 继续降到跨过 0.030 档,天期按新利率重算(0.0297 → 2 天)
     nid = c.offers[0][0]
     c.submitted.clear(); c.cancelled.clear(); _reset_offer_state()
     c.offers = [_offer(nid, 0.0305, 31, time.time() * 1000)]
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
-    assert _live_rates(c) == [pytest.approx(0.0297)] and _live_periods(c) == [4]
+    assert _live_rates(c) == [pytest.approx(0.0297)] and _live_periods(c) == [2]
 
 
 def test_dead_wall_step_down_respects_absolute_floor():

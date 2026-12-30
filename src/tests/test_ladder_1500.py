@@ -110,7 +110,7 @@ def test_below_trigger_places_single_rate_at_floor():
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
     rates = [r for _, r, _ in _submitted(c)]
     assert rates and all(r == pytest.approx(0.026) for r in rates)
-    assert all(p == period_for_rate(0.026) == 4 for _, _, p in _submitted(c))
+    assert all(p == period_for_rate(0.026) == 2 for _, _, p in _submitted(c))
 
 
 def test_each_rung_uses_its_own_period():
