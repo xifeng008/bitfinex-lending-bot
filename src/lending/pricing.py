@@ -1151,3 +1151,62 @@ def plan_ladder_offers(available: float, center_rate: float, cfg: dict) -> list[
             if c >= min_cents:
                 out.append((c / 100, rate))
     return out
+
+
+# ----------------------------------------------------------------------------
+# 2026-12-30 用户规则:两段式保底。
+# 正常保底 min_daily_rate_pct(0.026%)。挂单在 0.026% 上挂满 floor_hold_minutes(180 分钟)
+# 仍未成交,降 floor_step_pct(0.001%) 到 0.025%;之后低于 0.026% 的挂单在当前利率上
+# 每挂满 floor_step_minutes(60 分钟)再降 0.001%,最低到 absolute_min_daily_rate_pct(0.021%)。
+# 注意 absolute_floor_pct() 取 min 与 absolute 的较高者,仍是正常保底 0.026%,不受影响。
+# ----------------------------------------------------------------------------
+DEFAULT_FLOOR_STEP_PCT = 0.001
+DEFAULT_FLOOR_STEP_MINUTES = 60.0
+
+
+def hard_floor_pct(cfg: dict) -> float:
+    """两段式保底的绝对下限(默认 absolute_min_daily_rate_pct);不高于正常保底。"""
+    normal = float(cfg.get("min_daily_rate_pct", 0.0) or 0.0)
+    value = absolute_min_daily_rate(cfg)
+    if value <= 0:
+        return normal
+    return min(value, normal) if normal > 0 else value
+
+
+def floor_step_pct(cfg: dict) -> float:
+    return _cfg_float(cfg, "floor_step_pct", DEFAULT_FLOOR_STEP_PCT) or DEFAULT_FLOOR_STEP_PCT
+
+
+def floor_step_minutes(cfg: dict) -> float:
+    v = _cfg_float(cfg, "floor_step_minutes", DEFAULT_FLOOR_STEP_MINUTES)
+    return v if v > 0 else DEFAULT_FLOOR_STEP_MINUTES
+
+
+def floor_break_enabled(cfg: dict) -> bool:
+    """floor_hold_minutes > 0 且绝对下限低于正常保底时启用两段式保底。"""
+    normal = float(cfg.get("min_daily_rate_pct", 0.0) or 0.0)
+    return floor_hold_minutes(cfg) > 0 and hard_floor_pct(cfg) < normal - 1e-12
+
+
+def floor_break_next_rate(current_rate: float, age_minutes: float, cfg: dict) -> float | None:
+    """两段式保底的下一步利率;本轮不该降时返回 None。
+
+    age_minutes 是挂单在「当前利率」上挂了多久(交易所创建时间起算,撤单重挂后重新计时)。
+    - 当前利率 ≈ 正常保底 0.026%:挂满 floor_hold_minutes 后降一档。
+    - 绝对下限 <= 当前利率 < 0.026%:挂满 floor_step_minutes 后降一档。
+    - 已在绝对下限或更高利率:None。
+    """
+    if not floor_break_enabled(cfg):
+        return None
+    normal = float(cfg.get("min_daily_rate_pct", 0.0))
+    hard = hard_floor_pct(cfg)
+    cur = float(current_rate)
+    if cur > normal + 1e-9 or cur <= hard + 1e-9:
+        return None
+    if cur >= normal - 1e-9:
+        if age_minutes + 1e-9 < floor_hold_minutes(cfg):
+            return None
+    elif age_minutes + 1e-9 < floor_step_minutes(cfg):
+        return None
+    nxt = round(max(cur - floor_step_pct(cfg), hard), 8)
+    return nxt if nxt < cur - 1e-12 else None

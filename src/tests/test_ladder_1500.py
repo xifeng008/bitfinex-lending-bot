@@ -42,7 +42,7 @@ def test_config_size_and_floors():
         assert c["min_offer_size"] == 150
         assert c["min_dust_consolidate_size"] == 5.0
         assert c["min_daily_rate_pct"] == 0.026
-        assert c["absolute_min_daily_rate_pct"] == 0.026
+        assert c["absolute_min_daily_rate_pct"] == 0.021
         assert c["mode_b_min_daily_rate_pct"] == 0.026
         assert c["recall_unused_loans"] is False
 

@@ -162,10 +162,11 @@ def test_at_floor_020_never_drops_lower_even_after_24h(mode):
     client = _prepare(mode, [_offer(1, 0.020, 25 * 60, now_ms, period=2)])
     _run(client)
     assert _submitted_rates(client) == [pytest.approx(0.026, abs=1e-9)]
+    # 两段式保底:0.026 挂满 180 分钟后降到 0.025(单档、2 天)
     client2 = _prepare(mode, [_offer(2, 0.026, 60 * 60, now_ms, period=4)])
     _run(client2)
-    assert client2.cancelled == []
-    assert client2.submitted == []
+    assert _submitted_rates(client2) == [pytest.approx(0.025, abs=1e-9)]
+    assert int(client2.submitted[0]["period"]) == 2
 
 
 @pytest.mark.parametrize("mode", ["cached", "none"])

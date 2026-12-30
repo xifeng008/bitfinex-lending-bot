@@ -71,6 +71,9 @@ from lending.pricing import (
     ask_depth_target,
     depth_step_target,
     dead_wall_step_target,
+    floor_break_enabled,
+    floor_break_next_rate,
+    hard_floor_pct,
     ladder_rung_index,
     ladder_rung_rates,
     ladder_shifted_rate,
@@ -530,8 +533,11 @@ def offers_follow_new_rules(offers: list, cfg: dict, center_now: float | None) -
     """
     max_size = float(cfg.get("max_offer_size", 0) or 0)
     floor = offer_floor_pct(cfg)
+    # 两段式保底:合法降到 [绝对下限 0.021%, 正常保底 0.026%) 的挂单不算「低于保底」,重启时不撤。
+    low = hard_floor_pct(cfg) if floor_break_enabled(cfg) else floor
     rates = []
     total = 0.0
+    floor_break_seen = False
     for o in offers:
         try:
             amt = abs(float(o[O_AMOUNT] or 0))
@@ -540,10 +546,15 @@ def offers_follow_new_rules(offers: list, cfg: dict, center_now: float | None) -
             return False
         if max_size and amt > max_size + 0.01:
             return False
-        if rate < floor - 1e-9:
+        if rate < low - 1e-9:
             return False
+        if rate < floor - 1e-9:
+            floor_break_seen = True
         rates.append(rate)
         total += amt
+    if floor_break_seen:
+        # 有挂单处于两段式降价区间:不再按阶梯形状判定,避免把它们撤掉重挂回 0.026%
+        return True
     if center_now is None:
         return True
     center = max(float(center_now), floor)
@@ -836,7 +847,10 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
         on_wall_ladder = (wall is not None and wall_rate_a is not None
                           and ladder_rung_index(rate_now, float(wall_rate_a), cfg) is not None)
         if wall is not None and wall_rate_a is not None:
-            if on_wall_ladder or abs(rate_now - wall_rate_a) <= 1e-6:
+            floor_break_ready = (
+                rate_now <= normal_floor + 1e-9
+                and floor_break_next_rate(rate_now, wall_age_min, cfg) is not None)
+            if (on_wall_ladder or abs(rate_now - wall_rate_a) <= 1e-6) and not floor_break_ready:
                 if not wall_hold_timed_out(wall_age_min, cfg):
                     if verbose:
                         log(f"{currency}: 挂单 #{oid} {amount_s(offer)} @ {rate_now:.4f}%/日 守在大墙前(模式 A),"
@@ -883,6 +897,25 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
                 target = ladder_shifted_rate(rate_now, ladder_center, new_center, cfg)
             else:
                 target = new_center
+        # 两段式保底(正常保底 0.026% → 绝对下限 0.021%)。
+        # 计时用交易所创建时间 wall_age_min =「在当前利率上挂了多久」,跨长跑重启不丢。
+        if floor_break_enabled(cfg):
+            hard = hard_floor_pct(cfg)
+            # 低于绝对下限 0.021% 的挂单不属于两段式区间,仍按原逻辑抬回正常保底 0.026%
+            if hard - 1e-9 <= rate_now <= normal_floor + 1e-9:
+                recovered = (mode_a_retarget and wall_rate_a is not None
+                             and float(wall_rate_a) > normal_floor + 1e-9)
+                if not recovered:
+                    # 防回弹:模式 A 墙前价仍 <= 0.026%(或模式 B)时,不抬回、不重建阶梯
+                    rebuild_ladder = False
+                    nxt = floor_break_next_rate(rate_now, wall_age_min, cfg)
+                    if nxt is not None:
+                        target = nxt
+                        log(f"{currency}: 挂单 #{oid} {amount_s(offer)} @ {rate_now:.4f}%/日 在当前利率已挂 "
+                            f"{wall_age_min:.0f} 分钟仍未成交,两段式保底降到 {nxt:.4f}%/日"
+                            f"(绝对下限 {hard:.4f}%/日)")
+                    else:
+                        target = rate_now
         # 天期只由挂单利率决定,旧的「改挂短/长天期市场」不再单独触发撤单重挂,
         # 否则会在利率不变时反复撤单并把 40 分钟降价计时清零。
         if abs(target - rate_now) <= 1e-9 and not rebuild_ladder:
@@ -1056,6 +1089,10 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
         # 零头并单:沿用被撤挂单当时的利率,按单档挂回,不重新展开阶梯(避免把某一档挪成新的中心)
         if inherit_rate is not None:
             rate_keep = max(float(inherit_rate), offer_floor_pct(cfg))
+            if (floor_break_enabled(cfg)
+                    and hard_floor_pct(cfg) - 1e-9 <= float(inherit_rate) < offer_floor_pct(cfg) - 1e-9):
+                # 两段式保底已降到 0.026% 以下的挂单,零头并单后保持原利率
+                rate_keep = float(inherit_rate)
             for amount in split_amount(part_amount, cfg):
                 plan.append((amount, rate_keep, pick_period(rate_keep, market0, spike, cfg), market0, label))
                 plan_centers.append(None)
