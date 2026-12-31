@@ -242,7 +242,7 @@ def test_no_base_wall_falls_back_to_mode_b():
 def test_base_wall_below_floor_is_skipped_into_stage2_not_mode_b():
     # USD 0.014% 处 670 万基础墙 < 0.020:跳过,第二阶段从 0.020 开始
     book = [
-        _row(0.0140, 4_000_000),
+        _row(0.0140, 6_700_000),
         _row(0.0200, 300_000),
         _row(0.0210, 300_000),
         _row(0.0220, 300_000),
@@ -570,7 +570,7 @@ def test_mode_a_timeout_then_next_step_waits_40_minutes_no_loop():
 def test_mode_a_timeout_same_dead_wall_at_or_below_depth_stays_put():
     now = time.time() * 1000
     # 基础墙在 0.014(< 0.020),第二阶段目标桶 0.020 → 墙前价 0.020 = 保底;深度价 <= 0.020 或更高都不该撤单
-    book = [_row(0.0140, 4_000_000), _row(0.0200, 1_200_000), _row(0.0210, 100_000)]
+    book = [_row(0.0140, 6_700_000), _row(0.0200, 1_200_000), _row(0.0210, 100_000)]
     scan = mode_a_scan(book, USD)
     # 保底 0.026 后该簿没有模式 A 目标墙 → 模式 B;0.020 的挂单抬回保底 0.026
     assert scan["target_rate"] is None
@@ -786,7 +786,7 @@ def test_stage1_mega_wall_above_floor_front_runs_directly():
 
 def test_stage1_mega_wall_below_floor_still_skips_into_stage2():
     book = [
-        _row(0.0140, 4_000_000),   # 巨型但 < 0.020 → 跳过
+        _row(0.0140, 6_700_000),   # 巨型但 < 0.020 → 跳过
         _row(0.0200, 300_000),   # >= 50k → 单桶达标,目标 0.020
         _row(0.0210, 300_000),
         _row(0.0220, 300_000),
@@ -972,7 +972,7 @@ def test_bot_p3_wall_0040_places_at_00389(capsys):
 
 def test_bot_p3_wall_front_clamped_to_floor():
     c = FakeClient(book=_truncated_p2_no_wall(), frr=0.00036, available=1000)
-    c.book_p3 = [_row(0.0200, 4_000_000)]
+    c.book_p3 = [_row(0.0200, 5_000_000)]
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
     assert _rates(c) == [pytest.approx(0.0490), pytest.approx(0.0500), pytest.approx(0.0510)]  # P3 0.020 墙低于保底,无模式 A 目标 → 模式 B,深度价高 → 起挂上限 0.050 阶梯
 
@@ -1045,7 +1045,7 @@ def test_dead_wall_step_down_respects_absolute_floor():
     assert dead_wall_step_target(0.0372, 10, USD) == pytest.approx(0.0372)
     # 低于保底 0.026 的挂单抬回 0.026
     now = time.time() * 1000
-    c = FakeClient(offers=[_offer(1, 0.0200, 90, now, period=2)], book=[_row(0.0200, 4_000_000)], frr=0.0003)
+    c = FakeClient(offers=[_offer(1, 0.0200, 90, now, period=2)], book=[_row(0.0200, 5_000_000)], frr=0.0003)
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
     assert c.cancelled == [1] and _live_rates(c) == [pytest.approx(0.0260)]
     # 死墙降价途中 0.0205,31 分钟后降到 0.0200 而不是更低
@@ -1102,7 +1102,7 @@ def test_1755_stage1_base_and_direct_1_5m():
         s = mode_a_scan([_row(0.0300, 1_499_999), _row(0.0350, 900_000)], cfg)
         assert s["path"] != "direct"
     # 基础墙 < 0.020 即使 >= 1.5M 也跳过,从 0.020 进入第二阶段
-    s = mode_a_scan([_row(0.0140, 4_000_000), _row(0.0200, 300_000), _row(0.0210, 300_000)], USD)
+    s = mode_a_scan([_row(0.0140, 6_700_000), _row(0.0200, 300_000), _row(0.0210, 300_000)], USD)
     assert s["path"] != "direct" and s["start_bucket"] == 26
     assert s["target_rate"] is None  # 保底 0.026 起扫,簿上没有更高的桶
 

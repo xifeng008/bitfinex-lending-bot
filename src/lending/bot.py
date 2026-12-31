@@ -86,7 +86,6 @@ from lending.pricing import (
     ask_cumulative_amount,
     is_wall_front_offer,
     mode_a_scan,
-    BELOW_FLOOR_FILL_PATH,
     sniper_pct,
     split_sniper_main,
     wall_bucket_step_pct,
@@ -525,18 +524,7 @@ def close_unused_loans_below_floor(client: Bitfinex, symbol: str, currency: str,
     return closed
 
 
-def _below_floor_ladder_cfg(cfg: dict, center: float) -> dict:
-    # 低于保底的 > 400 万基础墙前价:给阶梯拆单一个不高于墙前价的保底,金额拆分与平时单档一致。
-    out = dict(cfg)
-    low = min(float(center), float(cfg.get("min_daily_rate_pct", 0.0) or 0.0))
-    out["min_daily_rate_pct"] = low
-    out["absolute_min_daily_rate_pct"] = low
-    out["mode_b_min_daily_rate_pct"] = low
-    return out
-
-
-def offers_follow_new_rules(offers: list, cfg: dict, center_now: float | None,
-                           keep_below: float | None = None) -> bool:
+def offers_follow_new_rules(offers: list, cfg: dict, center_now: float | None) -> bool:
     """已有未成交挂单是否已经符合新规则(用于进程重启后不再重复撤单重挂)。
 
     任一笔 > max_offer_size 或 < 保底 → 不符合。
@@ -559,10 +547,7 @@ def offers_follow_new_rules(offers: list, cfg: dict, center_now: float | None,
         if max_size and amt > max_size + 0.01:
             return False
         if rate < low - 1e-9:
-            # 低于保底的 > 400 万基础墙:挂在其墙前价(可低于 0.022%)的挂单符合规则,重启时不撤。
-            if keep_below is None or rate < float(keep_below) - 1e-9:
-                return False
-            floor_break_seen = True
+            return False
         if rate < floor - 1e-9:
             floor_break_seen = True
         rates.append(rate)
@@ -687,10 +672,7 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
                     log(f"{currency}: 大墙检测:P3 补扫找到目标墙桶 {scan['target_rate']:.3f}%/日")
                 else:
                     log(f"{currency}: 大墙检测:P3 补扫仍未找到目标墙({scan_p3['reason']})")
-    # 2026-12-31:低于保底但 > 400 万的基础墙作为目标墙时,墙前价允许低于 0.026% / 0.022%。
-    below_floor_fill = wall is not None and scan is not None and scan.get("path") == BELOW_FLOOR_FILL_PATH
-    wall_rate_a = (wall_front_rate(wall[0], cfg, from_p3=wall_from_p3, allow_below_floor=below_floor_fill)
-                   if wall is not None else None)
+    wall_rate_a = wall_front_rate(wall[0], cfg, from_p3=wall_from_p3) if wall is not None else None
     if wall is not None and wall_from_p3:
         log(f"{currency}: 大墙检测:目标墙来自 P3,P3 向上取整补偿 -{wall_bucket_step_pct(cfg):.4f}%/日:"
             f"P3 目标墙桶 {wall[0]:.4f}% → 墙前 {wall_rate_a:.4f}%/日"
@@ -718,9 +700,6 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
             if scan["path"] == "direct":
                 stage2 = (f"巨型墙直接插队:基础墙金额 {scan['base_amount']:,.0f} "
                           f">= wall_direct_front_min_amount,直接以基础墙桶 {scan['target_rate']:.3f}%/日 为目标墙,不进入第二阶段")
-            elif scan["path"] == BELOW_FLOOR_FILL_PATH:
-                stage2 = (f"基础墙金额 {scan['base_amount']:,.0f} > 400 万且低于保底,"
-                          f"按用户规则直接以基础墙桶 {scan['target_rate']:.3f}%/日 为目标墙,优先成交")
             elif scan["path"] == "vacuum":
                 stage2 = (f"第二阶段:真空区(截至桶 {scan['vacuum_at'] * step:.3f}% "
                           f"连续薄桶)→ 跳到桶 {scan['target_rate']:.3f}%/日")
@@ -742,9 +721,7 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
     # 新规则一次性重挂:本进程内该币种第一次运行时,撤掉全部已有未成交挂单,资金回到可用余额后按新规则重挂。
     if currency not in LADDER_MIGRATED:
         LADDER_MIGRATED.add(currency)
-        mig_center = wall_rate_a if wall is not None else start_rate_now
-        mig_keep_below = float(wall_rate_a) if below_floor_fill and wall_rate_a is not None else None
-        if offers and not offers_follow_new_rules(offers, cfg, mig_center, keep_below=mig_keep_below):
+        if offers and not offers_follow_new_rules(offers, cfg, wall_rate_a if wall is not None else start_rate_now):
             total_open = sum(abs(float(o[O_AMOUNT] or 0)) for o in offers)
             log(f"{currency}: 新规则上线,一次性撤掉已有未成交挂单 {len(offers)} 笔(合计 {total_open:.2f}),"
                 f"按新规则重挂(单笔 <= {float(cfg.get('max_offer_size', 1500)):.0f},保底 {offer_floor_pct(cfg):.4f}%/日,阶梯)")
@@ -869,19 +846,7 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
         # 阶梯:这笔挂单若是「以当前墙前价为中心」的某一档,视同守在墙前。
         on_wall_ladder = (wall is not None and wall_rate_a is not None
                           and ladder_rung_index(rate_now, float(wall_rate_a), cfg) is not None)
-        big_wall_fill_move = False
-        if below_floor_fill and wall is not None and wall_rate_a is not None:
-            # 低于保底的 > 400 万基础墙:已在墙前或更低的挂单保持不动(不抬回 0.026/0.022,不做死墙降价);
-            # 高于墙前价的挂单立即撤下,由新资金逻辑按墙前价单档重挂。
-            if rate_now <= float(wall_rate_a) + 1e-6:
-                if verbose:
-                    log(f"{currency}: 挂单 #{oid} {amount_s(offer)} @ {rate_now:.4f}%/日 已在 > 400 万基础墙前 "
-                        f"{wall_rate_a:.4f}%/日或更低,保持不动")
-                continue
-            big_wall_fill_move = True
-            log(f"{currency}: 挂单 #{oid} {amount_s(offer)} @ {rate_now:.4f}%/日 高于 > 400 万基础墙前价 "
-                f"{wall_rate_a:.4f}%/日,撤下后改挂墙前优先成交")
-        elif wall is not None and wall_rate_a is not None:
+        if wall is not None and wall_rate_a is not None:
             floor_break_ready = (
                 rate_now <= normal_floor + 1e-9
                 and floor_break_next_rate(rate_now, wall_age_min, cfg) is not None)
@@ -909,10 +874,7 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
                     mode_a_retarget = True
         ladder_center = None  # 这笔挂单所属阶梯的中心利率;None 表示按单档处理
         rebuild_ladder = False
-        if big_wall_fill_move:
-            target = float(wall_rate_a)
-            rebuild_ladder = True
-        elif mode_a_retarget:
+        if mode_a_retarget:
             target = float(wall_rate_a)
             rebuild_ladder = True
         elif dead_wall_step is not None:
@@ -937,7 +899,7 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
                 target = new_center
         # 两段式保底(正常保底 0.026% → 绝对下限 0.022%)。
         # 计时用交易所创建时间 wall_age_min =「在当前利率上挂了多久」,跨长跑重启不丢。
-        if floor_break_enabled(cfg) and not big_wall_fill_move:
+        if floor_break_enabled(cfg):
             hard = hard_floor_pct(cfg)
             # 低于绝对下限 0.022% 的挂单不属于两段式区间,仍按原逻辑抬回正常保底 0.026%
             if hard - 1e-9 <= rate_now <= normal_floor + 1e-9:
@@ -1123,16 +1085,8 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
             continue
         market0 = base_plan[0][3]
         center = float(fixed_rate) if fixed_rate is not None else float(base_plan[0][1])
-        fill_front = below_floor_fill and fixed_rate is not None and wall_rate_a is not None
-        if not fill_front:
-            center = max(center, offer_floor_pct(cfg))
+        center = max(center, offer_floor_pct(cfg))
         # 零头并单:沿用被撤挂单当时的利率,按单档挂回,不重新展开阶梯(避免把某一档挪成新的中心)
-        if inherit_rate is not None and fill_front:
-            # 零头并单也挂到 > 400 万基础墙前,不沿用高于墙前的旧利率。
-            for amount, _r in plan_ladder_offers(part_amount, center, _below_floor_ladder_cfg(cfg, center)):
-                plan.append((amount, center, pick_period(center, market0, spike, cfg), market0, label))
-                plan_centers.append(None)
-            continue
         if inherit_rate is not None:
             rate_keep = max(float(inherit_rate), offer_floor_pct(cfg))
             if (floor_break_enabled(cfg)
@@ -1141,12 +1095,6 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
                 rate_keep = float(inherit_rate)
             for amount in split_amount(part_amount, cfg):
                 plan.append((amount, rate_keep, pick_period(rate_keep, market0, spike, cfg), market0, label))
-                plan_centers.append(None)
-            continue
-        if fill_front:
-            # 墙前价低于保底:单档挂墙前价,不套阶梯、不抬回保底。
-            for amount, _r in plan_ladder_offers(part_amount, center, _below_floor_ladder_cfg(cfg, center)):
-                plan.append((amount, center, pick_period(center, market0, spike, cfg), market0, label))
                 plan_centers.append(None)
             continue
         rungs = ladder_rung_rates(center, cfg)
