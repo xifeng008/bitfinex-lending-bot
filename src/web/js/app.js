@@ -423,6 +423,7 @@ function renderFreshness() {
   return { updated, stale };
 }
 function updateFreshnessOnly() {
+  updatePositionCountdowns();
   if (!payload) return;
   const { updated, stale } = renderFreshness();
   if (stale !== lastStatusStale) {
@@ -500,9 +501,52 @@ function daysLeft(expiresMs) {
 }
 function fmtDaysLeft(d) {
   if (d == null || !isFinite(d)) return "–";
-  if (d < 0.5) return "< 1 天";
-  return `约 ${Math.max(1, Math.round(d))} 天`;
+  if (d <= 0) return "已到期";
+  // 剩余时间向下取整;微小补偿只用于消除加权平均带来的浮点误差。
+  if (d < 1) {
+    const totalMinutes = Math.min(1439, Math.floor(d * 1440 + 1e-7));
+    if (totalMinutes < 1) return "< 1 分钟";
+    const hours = Math.floor(totalMinutes / 60);
+    const minutes = totalMinutes % 60;
+    if (hours === 0) return `${minutes} 分钟`;
+    return minutes === 0 ? `${hours} 小时` : `${hours} 小时 ${minutes} 分钟`;
+  }
+  const totalHours = Math.floor(d * 24 + 1e-8);
+  const days = Math.floor(totalHours / 24);
+  const hours = totalHours % 24;
+  return hours === 0 ? `${days} 天` : `${days} 天 ${hours} 小时`;
 }
+
+// 即使 data.json 没有变化,也按当前时间更新剩余到期文本,不重绘整张表。
+let posCountdown = [];
+function positionCountdownAttr(items, prefix) {
+  const index = posCountdown.length;
+  posCountdown.push({ items, prefix: prefix || "" });
+  return `data-pos-countdown="${index}"`;
+}
+function countdownHtml(text) {
+  return esc(text).replace(/(\d+) (天|小时|分钟)/g, '<span class="pos-time-unit">$1 $2</span>');
+}
+function updatePositionCountdowns() {
+  if (!posCountdown.length || typeof document.querySelectorAll !== "function") return;
+  const now = Date.now();
+  document.querySelectorAll("#posTable [data-pos-countdown]").forEach(el => {
+    const entry = posCountdown[Number(el.getAttribute("data-pos-countdown"))];
+    if (!entry) return;
+    let sum = 0, weight = 0;
+    for (const p of entry.items) {
+      if (!p.expires_ms) continue;
+      const dl = Math.max(0, (Number(p.expires_ms) - now) / 86400000);
+      const w = Number(p.amount) || 1;
+      sum += dl * w;
+      weight += w;
+    }
+    const days = weight > 0 ? sum / weight : null;
+    const text = entry.prefix + fmtDaysLeft(days);
+    if (el.textContent !== text) el.innerHTML = countdownHtml(text);
+  });
+}
+
 function fmtShortDate(ms) {
   if (!ms) return "–";
   const d = new Date(ms);
@@ -815,6 +859,7 @@ function sortArrow(key) {
 }
 
 function renderPositionCard(d, unit) {
+  posCountdown = [];
   const set = (id, html) => { const el = document.getElementById(id); if (el) el.innerHTML = html; };
   const items = (d.lent && d.lent.items) || [];
   const offers = d.offers || [];
@@ -931,7 +976,9 @@ function renderPositionCard(d, unit) {
         const stTxt = p.used ? "生息中" : "已提供";
         const pDays = p._daysLeft;
         const pSoon = pDays != null && pDays <= 3 ? " soon" : "";
-        const expText = p.expires_ms ? `${fmtShortDate(p.expires_ms)} · ${fmtDaysLeft(pDays)}` : "–";
+        const expPrefix = p.expires_ms ? `${fmtShortDate(p.expires_ms)} · ` : "";
+        const expText = p.expires_ms ? expPrefix + fmtDaysLeft(pDays) : "–";
+        const expAttr = p.expires_ms ? " " + positionCountdownAttr([p], expPrefix) : "";
         return `<div class="pos-loan-item">
           <div class="pos-loan-l">
             <span class="pos-loan-amt">${esc(maskAmt(p.amount, 2))} ${esc(rowUnit)}</span>
@@ -939,7 +986,7 @@ function renderPositionCard(d, unit) {
           </div>
           <div class="pos-loan-r">
             <span>${p.period != null ? `${p.period}天` : ""}</span>
-            <span class="${pSoon}">${esc(expText)}</span>
+            <span class="${pSoon}"${expAttr}>${countdownHtml(expText)}</span>
           </div>
         </div>`;
       }).join("");
@@ -961,7 +1008,7 @@ function renderPositionCard(d, unit) {
       <td><div>${grossApr.toFixed(2)}%</div><div class="pos-sub pos-net-apr">实 ${netApr.toFixed(2)}%</div></td>
       <td>${g.count}</td>
       <td>${esc(maskAmt(g.amount, 2))}</td>
-      <td><div class="pos-exp${expCls}">${esc(expLabel)}</div><div class="pos-sub">${esc(periods)}</div></td>
+      <td><div class="pos-exp${expCls}" ${positionCountdownAttr(g.items, "")}>${countdownHtml(expLabel)}</div><div class="pos-sub">${esc(periods)}</div></td>
       <td class="pos-share-cell"><div class="pos-share-val">${share.toFixed(1)}%</div><div class="sharebar"><i style="width:${Math.max(0, Math.min(100, share)).toFixed(1)}%"></i></div></td>
     </tr>${detailHtml}`;
   }).join("") : `<tr><td class="pos-empty" colspan="6">${posMatFilter != null ? (posMatFilter === "gt30" ? "暂无 30 日以上到期仓位" : `近 ${posMatFilter} 日内暂无到期仓位`) : "当前无在贷"}</td></tr>`;

@@ -679,6 +679,10 @@ footer { max-width: 600px; margin: 18px auto 0; padding: 0 var(--pad); color: va
 @media (max-width: 720px) {
   .pos-table th { font-size: 11px; }
   .pos-table td { font-size: 12px; padding-left: 4px; }
+  .pos-exp { white-space: normal; line-height: 1.35; }
+  .pos-time-unit { white-space: nowrap; }
+  .pos-loan-item { flex-wrap: wrap; row-gap: 2px; }
+  .pos-loan-r { flex-wrap: wrap; justify-content: flex-end; white-space: normal; margin-left: auto; }
   .pos-table .barcell { width: 30px; padding-left: 6px; }
   .sharebar { min-width: 22px; }
 }
