@@ -526,7 +526,7 @@ def close_unused_loans_below_floor(client: Bitfinex, symbol: str, currency: str,
 
 
 def _below_floor_ladder_cfg(cfg: dict, center: float) -> dict:
-    # 低于保底的 > 100 万基础墙前价:给拆单逻辑一个不高于墙前价的保底,金额拆分与平时单档一致。
+    # 低于保底的 > 150 万基础墙前价:给拆单逻辑一个不高于墙前价的保底,金额拆分与平时单档一致。
     out = dict(cfg)
     low = min(float(center), float(cfg.get("min_daily_rate_pct", 0.0) or 0.0))
     out["min_daily_rate_pct"] = low
@@ -559,7 +559,7 @@ def offers_follow_new_rules(offers: list, cfg: dict, center_now: float | None,
         if max_size and amt > max_size + 0.01:
             return False
         if rate < low - 1e-9:
-            # 低于保底的 > 100 万基础墙生效时,低于 0.022% 的挂单不在重启时被一次性撤掉;
+            # 低于保底的 > 150 万基础墙生效时,低于 0.022% 的挂单不在重启时被一次性撤掉;
             # 高于墙前价的由 10 分钟重新对齐处理,已在墙前或更低的保持不动。
             if keep_below is None:
                 return False
@@ -689,7 +689,7 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
                     log(f"{currency}: 大墙检测:P3 补扫找到目标墙桶 {scan['target_rate']:.3f}%/日")
                 else:
                     log(f"{currency}: 大墙检测:P3 补扫仍未找到目标墙({scan_p3['reason']})")
-    # 2026-12-31:低于保底但 > 100 万的基础墙作为目标墙时,墙前价允许低于 0.026% / 0.022%。
+    # 2026-12-31:低于保底但 > 150 万的基础墙作为目标墙时,墙前价允许低于 0.026% / 0.022%。
     below_floor_fill = wall is not None and scan is not None and scan.get("path") == BELOW_FLOOR_FILL_PATH
     wall_rate_a = (wall_front_rate(wall[0], cfg, from_p3=wall_from_p3, allow_below_floor=below_floor_fill)
                    if wall is not None else None)
@@ -721,7 +721,7 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
                 stage2 = (f"巨型墙直接插队:基础墙金额 {scan['base_amount']:,.0f} "
                           f">= wall_direct_front_min_amount,直接以基础墙桶 {scan['target_rate']:.3f}%/日 为目标墙,不进入第二阶段")
             elif scan["path"] == BELOW_FLOOR_FILL_PATH:
-                stage2 = (f"基础墙金额 {scan['base_amount']:,.0f} > 100 万且低于保底,"
+                stage2 = (f"基础墙金额 {scan['base_amount']:,.0f} > 150 万且低于保底,"
                           f"按用户规则直接以基础墙桶 {scan['target_rate']:.3f}%/日 为目标墙,优先成交")
             elif scan["path"] == "vacuum":
                 stage2 = (f"第二阶段:真空区(截至桶 {scan['vacuum_at'] * step:.3f}% "
@@ -874,22 +874,22 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
         fill_hold = False
         fill_move = False
         if below_floor_fill and wall is not None and wall_rate_a is not None:
-            # 低于保底的 > 100 万基础墙:已在墙前或更低的挂单保持不动(不抬回 0.026/0.022,不做死墙降价);
+            # 低于保底的 > 150 万基础墙:已在墙前或更低的挂单保持不动(不抬回 0.026/0.022,不做死墙降价);
             # 高于墙前价的挂单按原有 10 分钟重新对齐节奏撤下,由新资金逻辑按墙前价单档重挂。
             if rate_now <= float(wall_rate_a) + 1e-6:
                 if verbose:
-                    log(f"{currency}: 挂单 #{oid} {amount_s(offer)} @ {rate_now:.4f}%/日 已在 > 100 万基础墙前 "
+                    log(f"{currency}: 挂单 #{oid} {amount_s(offer)} @ {rate_now:.4f}%/日 已在 > 150 万基础墙前 "
                         f"{wall_rate_a:.4f}%/日或更低,保持不动")
                 continue
             rescan = wall_rescan_minutes(cfg)
             if rescan > 0 and wall_age_min + 1e-9 >= rescan:
                 fill_move = True
-                log(f"{currency}: 挂单 #{oid} {amount_s(offer)} @ {rate_now:.4f}%/日 高于 > 100 万基础墙前价 "
+                log(f"{currency}: 挂单 #{oid} {amount_s(offer)} @ {rate_now:.4f}%/日 高于 > 150 万基础墙前价 "
                     f"{wall_rate_a:.4f}%/日,已挂 {wall_age_min:.0f} 分钟,撤下后改挂墙前优先成交")
             else:
                 fill_hold = True
                 if verbose:
-                    log(f"{currency}: 挂单 #{oid} @ {rate_now:.4f}%/日 高于 > 100 万基础墙前价 "
+                    log(f"{currency}: 挂单 #{oid} @ {rate_now:.4f}%/日 高于 > 150 万基础墙前价 "
                         f"{wall_rate_a:.4f}%/日,未满 {rescan:.0f} 分钟,暂不重新对齐")
         elif wall is not None and wall_rate_a is not None:
             floor_break_ready = (
@@ -1140,7 +1140,7 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
             center = max(center, offer_floor_pct(cfg))
         # 零头并单:沿用被撤挂单当时的利率,按单档挂回,不重新展开阶梯(避免把某一档挪成新的中心)
         if inherit_rate is not None and fill_front:
-            # 零头并单也挂到 > 100 万基础墙前,不沿用旧利率、不抬回保底。
+            # 零头并单也挂到 > 150 万基础墙前,不沿用旧利率、不抬回保底。
             for amount, _r in plan_ladder_offers(part_amount, center, _below_floor_ladder_cfg(cfg, center)):
                 plan.append((amount, center, pick_period(center, market0, spike, cfg), market0, label))
                 plan_centers.append(None)

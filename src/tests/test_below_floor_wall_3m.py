@@ -1,7 +1,7 @@
 """2026-12-31 用户规则:低于保底 0.026% 的第一阶段基础墙金额超过门槛时,直接以它为目标墙,挂到墙前优先成交。
 
-2027-01-01 门槛由 3,000,000 降为 1,000,000。
-USD、UST 相同;严格大于 1,000,000 才生效;墙前价 = 墙 - 0.001%(P3 为 - 0.002%),可低于 0.022%。
+2027-01-01 门槛由 3,000,000 降为 1,500,000。
+USD、UST 相同;严格大于 1,500,000 才生效;墙前价 = 墙 - 0.001%(P3 为 - 0.002%),可低于 0.022%。
 """
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ CFG = json.loads(open("config.json", encoding="utf-8").read())["currencies"]
 USD = dict(CFG["USD"])
 UST = dict(CFG["UST"])
 
-# 近似当前盘口:USD 基础墙 0.014%,UST 基础墙 0.020%,都远超 100 万;0.026 附近另有第二阶段目标。
+# 近似当前盘口:USD 基础墙 0.014%,UST 基础墙 0.020%,都远超 150 万;0.026 附近另有第二阶段目标。
 USD_BIG = [_row(0.0140, 6_250_000), _row(0.0260, 60_000), _row(0.0270, 300_000)]
 UST_BIG = [_row(0.0200, 8_670_000), _row(0.0260, 60_000), _row(0.0270, 300_000)]
 
@@ -58,9 +58,9 @@ def test_big_wall_below_floor_becomes_target_and_new_funds_hang_in_front(currenc
     assert sum(float(x["amount"]) for x in c.submitted) == pytest.approx(4500.0)
 
 
-@pytest.mark.parametrize("amount", [1_000_000, 900_000])
+@pytest.mark.parametrize("amount", [1_500_000, 1_000_001, 1_000_000, 900_000])
 @pytest.mark.parametrize("currency", ["USD", "UST"])
-def test_wall_of_1m_or_less_below_floor_still_skipped(amount, currency):
+def test_wall_of_1_5m_or_less_below_floor_still_skipped(amount, currency):
     cfg = USD if currency == "USD" else UST
     book = [_row(0.0140, amount), _row(0.0270, 900_000)]
     s = mode_a_scan(book, cfg)
@@ -71,9 +71,9 @@ def test_wall_of_1m_or_less_below_floor_still_skipped(amount, currency):
     assert _rates(c) and all(r >= 0.026 - 1e-9 for r in _rates(c))
 
 
-@pytest.mark.parametrize("amount", [1_000_001, 2_500_000, 3_000_000, 3_000_001])
+@pytest.mark.parametrize("amount", [1_500_001, 2_500_000, 3_000_000, 3_000_001])
 @pytest.mark.parametrize("currency", ["USD", "UST"])
-def test_wall_above_1m_qualifies(amount, currency):
+def test_wall_above_1_5m_qualifies(amount, currency):
     # 2,500,000 与刚好 3,000,000 在旧 300 万门槛下会被跳过,现在改为挂墙前
     cfg = USD if currency == "USD" else UST
     s = mode_a_scan([_row(0.0140, amount), _row(0.0270, 900_000)], cfg)
@@ -81,7 +81,7 @@ def test_wall_above_1m_qualifies(amount, currency):
 
 
 @pytest.mark.parametrize("currency", ["USD", "UST"])
-def test_wall_between_1m_and_3m_below_floor_hangs_in_front(currency):
+def test_wall_between_1_5m_and_3m_below_floor_hangs_in_front(currency):
     cfg = USD if currency == "USD" else UST
     book = [_row(0.0140, 2_500_000), _row(0.0270, 900_000)]
     c = FakeClient(book=book, available=1000.0)
