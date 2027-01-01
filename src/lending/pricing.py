@@ -760,8 +760,8 @@ DEFAULT_WALL_VACUUM_MAX_AMOUNT = 20_000.0  # 仅作记录:真空桶 < 20,000,仍
 DEFAULT_WALL_VACUUM_CONSECUTIVE = 3
 DEFAULT_WALL_VACUUM_TARGET_AMOUNT = 100_000.0  # 旧真空区规则已取消,不再使用
 DEFAULT_WALL_TARGET_MIN_AMOUNT = 50_000.0  # 第二阶段目标墙所在桶本身金额须 >= 此值
-DEFAULT_WALL_BELOW_FLOOR_FILL_AMOUNT = 3_000_000.0  # 2026-12-31:低于保底的基础墙金额 > 此值时,以它为目标墙挂墙前
-BELOW_FLOOR_FILL_PATH = "below_floor_fill"  # mode_a_scan path:低于保底的 > 300 万基础墙直接作为目标墙
+DEFAULT_WALL_BELOW_FLOOR_FILL_AMOUNT = 1_000_000.0  # 2027-01-01 由 300 万改为 100 万;2026-12-31:低于保底的基础墙金额 > 此值时,以它为目标墙挂墙前
+BELOW_FLOOR_FILL_PATH = "below_floor_fill"  # mode_a_scan path:低于保底的 > 100 万基础墙直接作为目标墙
 DEFAULT_WALL_STAGE2_MAX_RATE_PCT = 0.045  # 模式 A 上限 0.045%(含):第一阶段基础墙高于此值即放弃模式 A;第二阶段最多扫到此值
 WALL_RATE_TOL_PCT = 1e-6  # 判断挂单是否正好在墙前时的浮点容忍(日利率%)
 
@@ -856,9 +856,9 @@ def mode_a_scan(book: list, cfg: dict) -> dict:
         res["reason"] = f"第一阶段基础墙 {wall_bucket_rate(base, step):.3f}% 高于 0.045% 上限,放弃模式 A"
         return res
     # 2026-12-31 用户规则:第一阶段基础墙(单个 0.001% 桶)低于保底 0.026%、但金额严格大于
-    # wall_below_floor_fill_amount(300 万)时,不再跳过,直接以该基础墙为目标墙,挂到墙前
+    # wall_below_floor_fill_amount(100 万)时,不再跳过,直接以该基础墙为目标墙,挂到墙前
     # (墙利率 - 0.001%,P3 再多减 0.001%),墙前价可以低于 0.022% / 0.026%。
-    # 金额 <= 300 万时仍按原规则跳过,从 0.026% 进入第二阶段。USD、UST 相同。
+    # 金额 <= 100 万时仍按原规则跳过,从 0.026% 进入第二阶段。USD、UST 相同。
     fill_need = _cfg_float(cfg, "wall_below_floor_fill_amount", DEFAULT_WALL_BELOW_FLOOR_FILL_AMOUNT)
     if fill_need > 0 and base < floor_bucket and buckets[base] > fill_need + 1e-6:
         res.update(target_bucket=base, target_rate=wall_bucket_rate(base, step), path=BELOW_FLOOR_FILL_PATH,
@@ -947,7 +947,7 @@ def wall_front_rate(wall_rate: float, cfg: dict, from_p3: bool = False,
     comp = wall_bucket_step_pct(cfg) if from_p3 else 0.0
     front = float(wall_rate) - comp - wall_undercut_pct(cfg)
     if allow_below_floor:
-        # 低于保底的 > 300 万基础墙:墙前价不抬回 0.026% / 0.022%。
+        # 低于保底的 > 100 万基础墙:墙前价不抬回 0.026% / 0.022%。
         return round(front, 8)
     return max(front, absolute_floor_pct(cfg))
 

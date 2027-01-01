@@ -77,7 +77,7 @@ class FakeClient:
         if path.startswith("book/"):
             if self.book is not None:
                 return self.book
-            return [[LOW_BOOK_RATE, 30, 1, 1e6], [LOW_BOOK_RATE, 30, -1, 1e6]]
+            return [[LOW_BOOK_RATE, 30, 1, 5e5], [LOW_BOOK_RATE, 30, -1, 5e5]]  # 合计 100 万,不超过低于保底墙前门槛
         if path.startswith("candles/"):
             return []
         raise AssertionError(f"unexpected public {path}")
