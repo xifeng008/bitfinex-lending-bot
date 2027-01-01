@@ -1,5 +1,6 @@
 """2026-12-30 两段式保底:0.026% 挂满 180 分钟降到 0.025%,之后每 60 分钟降 0.001%,最低 0.022%;防回弹。"""
 from __future__ import annotations
+from conftest import assert_scattered
 
 import json
 import time
@@ -131,7 +132,7 @@ def test_realign_up_when_mode_a_wall_front_above_floor(rate):
     assert c.cancelled == [1]
     live = _live(c)
     # 重新对齐到墙前 0.027 的三档阶梯 0.026 / 0.027 / 0.028(下沿按阶梯规则可为 0.026)
-    assert live == [pytest.approx(0.026), pytest.approx(0.027), pytest.approx(0.028)]
+    assert len(live) == 3 and assert_scattered(live, 0.027) is None
 
 
 @pytest.mark.parametrize("rate", [0.025, 0.024, 0.022])

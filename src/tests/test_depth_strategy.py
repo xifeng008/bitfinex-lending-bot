@@ -1,5 +1,6 @@
 """2026-12-25 策略:累计卖盘深度参考价、FRR 封顶 0.045% 双锚起挂、每 40 分钟 0.0008 降价、2 档天期、未使用贷款价差收回。"""
 from __future__ import annotations
+from conftest import assert_scattered
 
 import json
 import time
@@ -147,7 +148,7 @@ def test_no_24h_pause_at_old_floor():
 # ---------------------------------------------------------------- periods
 
 @pytest.mark.parametrize("rate,days", [
-    (0.0239, 2), (0.0259, 2), (0.026, 2), (0.0299, 2), (0.030, 2), (0.0300001, 120),
+    (0.0239, 2), (0.0259, 2), (0.026, 2), (0.028999, 2), (0.029, 120), (0.0299, 120), (0.030, 120), (0.0300001, 120),
     (0.0359, 120), (0.036, 120), (0.0459, 120), (0.046, 120), (0.070, 120),
     (0.15, 120), (0.020, 2),
 ])
@@ -296,12 +297,12 @@ def test_bot_new_funds_start_at_max_of_depth_and_frr():
     c = FakeClient(book=DEPTH_BOOK_USD, frr=0.00029, available=1000)
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
     # USD 25 万深度:0.028 档即达标 → 深度价 0.028 <= 0.035 → 起挂 0.035;FRR 不再拉高或压低
-    assert _rates(c) == [pytest.approx(0.034), pytest.approx(0.035), pytest.approx(0.036)]
+    assert len(_rates(c)) == 3 and assert_scattered(_rates(c), 0.035) is None
     assert _periods(c) == [120, 120, 120]
 
     c2 = FakeClient(book=DEPTH_BOOK_USD, frr=0.00035, available=500)
     run_currency(c2, "USD", dict(USD), dry_run=False, verbose=False)
-    assert _rates(c2) == [pytest.approx(0.034), pytest.approx(0.035), pytest.approx(0.036)]
+    assert len(_rates(c2)) == 3 and assert_scattered(_rates(c2), 0.035) is None
 
 
 def test_bot_new_funds_floor_when_market_low_and_period_2d():
@@ -309,7 +310,7 @@ def test_bot_new_funds_floor_when_market_low_and_period_2d():
     c = FakeClient(book=book, frr=0.00015, available=500)
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
     # 深度价 0.012 <= 0.035 → 起挂 0.035,阶梯 0.034 / 0.035 / 0.036
-    assert _rates(c) == [pytest.approx(0.034), pytest.approx(0.035), pytest.approx(0.036)]
+    assert len(_rates(c)) == 3 and assert_scattered(_rates(c), 0.035) is None
     assert _periods(c) == [120, 120, 120]
 
 
@@ -425,11 +426,11 @@ def test_bot_ust_uses_100k_and_usd_uses_500k_depth_target():
     c = FakeClient(book=book, frr=0.0001, available=500)
     run_currency(c, "UST", dict(UST), dry_run=False, verbose=False)
     LADDER_035 = [pytest.approx(0.034), pytest.approx(0.035), pytest.approx(0.036)]
-    assert _rates(c) == LADDER_035  # 累计 11 万 < 门槛,25 万在 0.033 档 <= 0.035 → 0.035
+    assert len(_rates(c)) == 3 and assert_scattered(_rates(c), 0.035) is None  # 起挂 0.035
 
     c2 = FakeClient(book=book, frr=0.0001, available=500)
     run_currency(c2, "USD", dict(USD), dry_run=False, verbose=False)
-    assert _rates(c2) == LADDER_035  # 累计 11 万 < 门槛,25 万在 0.033 档 <= 0.035 → 0.035
+    assert len(_rates(c2)) == 3 and assert_scattered(_rates(c2), 0.035) is None  # 起挂 0.035
 
 
 # ---------------------------------------------------------------- FRR cap
@@ -458,15 +459,15 @@ def test_bot_new_funds_respect_frr_cap():
     for ccy, cfg in (("USD", USD), ("UST", UST)):
         c = FakeClient(book=low_book, frr=0.000596, available=500)
         run_currency(c, ccy, dict(cfg), dry_run=False, verbose=False)
-        assert _rates(c) == [pytest.approx(0.034), pytest.approx(0.035), pytest.approx(0.036)]  # 深度价 0.030 <= 0.035 → 0.035,FRR 不再起作用
+        assert len(_rates(c)) == 3 and assert_scattered(_rates(c), 0.035) is None  # 深度价 0.030 <= 0.035 → 0.035,FRR 不再起作用
         assert _periods(c) == [120, 120, 120]
 
     high_book = [_row(0.00055, 1_400_000)]  # 深度价 0.055 > 0.045;不足 150 万,不触发模式 A
     for ccy, cfg in (("USD", USD), ("UST", UST)):
         c = FakeClient(book=high_book, frr=0.000596, available=500)
         run_currency(c, ccy, dict(cfg), dry_run=False, verbose=False)
-        assert _rates(c) == [pytest.approx(0.049), pytest.approx(0.05), pytest.approx(0.051)]  # 深度价 0.055 > 0.035 → 深度价,但封顶 0.050
+        assert len(_rates(c)) == 3 and assert_scattered(_rates(c), 0.050) is None  # 深度价 0.055 > 0.035 → 深度价,但封顶 0.050,分散在 [0.050, 0.051]
 
     c = FakeClient(book=low_book, frr=0.00036, available=500)
     run_currency(c, "UST", dict(UST), dry_run=False, verbose=False)
-    assert _rates(c) == [pytest.approx(0.034), pytest.approx(0.035), pytest.approx(0.036)]  # 深度价 0.030 <= 0.035 → 0.035
+    assert len(_rates(c)) == 3 and assert_scattered(_rates(c), 0.035) is None  # 深度价 0.030 <= 0.035 → 0.035

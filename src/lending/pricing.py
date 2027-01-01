@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+import random
 from decimal import Decimal, ROUND_FLOOR
 
 from lending.bfx import MAX_PERIOD_DAYS, MIN_PERIOD_DAYS, REFERENCE_PERIOD_DAYS, PT_AMOUNT, PT_MTS, PT_PERIOD, PT_RATE
@@ -98,8 +99,9 @@ def split_amount(available: float, cfg: dict) -> list[float]:
     return [chunk] * n if chunk >= min_size else []
 
 
-# 用户规则(2027-01-01):天期按挂单自己的日利率%分 2 档
-PERIOD_LONG_ABOVE_PCT = 0.030  # > 0.030%/日 → 120 天;<= 0.030%/日(含刚好 0.030)→ 2 天
+# 用户规则(2027-01-01 13:58):天期按挂单自己的日利率%分 2 档
+PERIOD_LONG_FROM_PCT = 0.029   # >= 0.029%/日(含刚好 0.029)→ 120 天;< 0.029%/日 → 2 天
+PERIOD_LONG_ABOVE_PCT = PERIOD_LONG_FROM_PCT  # 兼容旧名
 PERIOD_BAND_120_PCT = PERIOD_LONG_ABOVE_PCT  # 兼容旧名
 PERIOD_BAND_60_PCT = 0.036    # 兼容旧名,不再用于天期分档
 PERIOD_BAND_30_PCT = PERIOD_LONG_ABOVE_PCT  # 兼容旧名
@@ -107,13 +109,13 @@ PERIOD_BAND_3_PCT = 0.026     # 兼容旧名,不再用于天期分档
 PERIOD_BAND_4_PCT = PERIOD_BAND_3_PCT      # 兼容旧名
 PERIOD_BAND_LONG_PCT = PERIOD_BAND_30_PCT  # 兼容旧名
 PERIOD_BAND_MID_PCT = PERIOD_BAND_3_PCT    # 兼容旧名
-_BAND_EPS = 1e-9              # 浮点误差容忍,避免 0.0299999999 被判到下一档
+_BAND_EPS = 1e-9              # 浮点误差容忍,避免 0.0289999999 被判到下一档
 
 
 def period_for_rate(rate_pct: float) -> int:
-    """按挂单自身日利率%(每日)决定天期:>0.030 → 120;<=0.030(含刚好 0.030)→ 2。"""
+    """按挂单自身日利率%(每日)决定天期:>=0.029(含刚好 0.029)→ 120;<0.029 → 2。"""
     rate = float(rate_pct)
-    if rate > PERIOD_LONG_ABOVE_PCT + _BAND_EPS:
+    if rate + _BAND_EPS >= PERIOD_LONG_FROM_PCT:
         return MAX_PERIOD_DAYS
     return MIN_PERIOD_DAYS
 
@@ -1058,11 +1060,13 @@ def dead_wall_step_target(current_rate: float, age_minutes: float, cfg: dict,
 
 
 # ----------------------------------------------------------------------------
-# 2026-12-30 用户规则:单笔上限 1500;所有挂单保底 0.026%/日;
-# 策略利率 R >= 0.0265%/日 时按 R-0.001 / R / R+0.001 三档阶梯挂单(下沿不低于 0.026)。
+# 2026-12-30 用户规则:单笔上限 1500;所有挂单保底 0.026%/日。
+# 2027-01-01 13:58 用户规则:策略利率 R >= 0.0265%/日 时,各笔挂单利率在
+# [R, R+0.001%] 内随机分散(最低就是 R,不再挂 R-0.001%;最高 R+0.001%)。
 # ----------------------------------------------------------------------------
-LADDER_TRIGGER_RATE_PCT = 0.0265  # R >= 此值(含)才用三档阶梯
-LADDER_OFFSET_PCT = 0.001        # 阶梯上下各偏 0.001%/日
+LADDER_TRIGGER_RATE_PCT = 0.0265  # R >= 此值(含)才随机分散
+LADDER_OFFSET_PCT = 0.001        # 分散区间宽度:最高 = R + 0.001%/日
+LADDER_RATE_DECIMALS = 6         # 随机利率四舍五入到 0.000001%/日
 OFFER_RATE_TOL_PCT = 1e-6
 
 
@@ -1076,47 +1080,44 @@ def ladder_enabled_for(center_rate: float, cfg: dict) -> bool:
 
 
 def ladder_rung_rates(center_rate: float, cfg: dict) -> list[float]:
-    """中心利率 R 对应的挂单利率列表(低 → 高)。
+    """中心利率 R 对应的分散区间端点(低 → 高)。
 
-    R 先抬到保底。R < 0.0265 时只有一档 [R];R >= 0.0265 时为
-    [max(R-0.001, 保底), R, R+0.001],重复的档合并。
+    R 先抬到保底。R < 0.0265 时只有一档 [R];R >= 0.0265 时返回 [R, R+0.001],
+    表示挂单利率随机落在这个闭区间内,而不是只挂这两个端点。
     """
     floor = offer_floor_pct(cfg)
-    r = max(float(center_rate), floor)
+    r = round(max(float(center_rate), floor), 8)
     if not ladder_enabled_for(r, cfg):
-        return [round(r, 8)]
-    out: list[float] = []
-    for x in (max(r - LADDER_OFFSET_PCT, floor), r, r + LADDER_OFFSET_PCT):
-        x = round(max(x, floor), 8)
-        if not any(abs(x - y) <= 1e-9 for y in out):
-            out.append(x)
-    return sorted(out)
+        return [r]
+    return [r, round(r + LADDER_OFFSET_PCT, 8)]
 
 
 def ladder_rung_index(offer_rate: float, center_rate: float, cfg: dict) -> int | None:
-    """挂单利率是否是中心利率 R 的阶梯档之一;是则返回档位序号,否则 None。"""
-    for i, x in enumerate(ladder_rung_rates(center_rate, cfg)):
-        if abs(float(offer_rate) - x) <= OFFER_RATE_TOL_PCT:
-            return i
+    """挂单利率是否属于中心利率 R 的挂单:在分散区间 [R, R+0.001] 内(未启用分散时须等于 R)。
+
+    属于则返回 0,否则 None。
+    """
+    bounds = ladder_rung_rates(center_rate, cfg)
+    rate = float(offer_rate)
+    if len(bounds) == 1:
+        return 0 if abs(rate - bounds[0]) <= OFFER_RATE_TOL_PCT else None
+    lo, hi = bounds
+    if lo - OFFER_RATE_TOL_PCT <= rate <= hi + OFFER_RATE_TOL_PCT:
+        return 0
     return None
 
 
 def ladder_shifted_rate(offer_rate: float, old_center: float, new_center: float, cfg: dict) -> float:
-    """阶梯整体平移:保持该档相对中心的位置,把中心从 old_center 移到 new_center。
+    """分散区间整体平移:保持该笔相对中心 R 的随机偏移,把中心从 old_center 移到 new_center。
 
-    平移后若新中心 < 0.0265(不再用阶梯),所有档都落到新中心;结果不低于保底。
+    平移后若新中心 < 0.0265(不再分散),落到新中心;结果不低于保底,也不超出新区间。
     """
     floor = offer_floor_pct(cfg)
+    old_c = max(float(old_center), floor)
     new_c = max(float(new_center), floor)
-    idx = ladder_rung_index(offer_rate, old_center, cfg)
-    old_rungs = ladder_rung_rates(old_center, cfg)
-    if idx is None or not ladder_enabled_for(new_c, cfg):
+    if ladder_rung_index(offer_rate, old_center, cfg) is None or not ladder_enabled_for(new_c, cfg):
         return round(new_c, 8)
-    new_rungs = ladder_rung_rates(new_c, cfg)
-    if len(old_rungs) == len(new_rungs):
-        return new_rungs[idx]
-    # 档数不同(下沿被保底抬起合并)时按相对偏移平移
-    offset = float(offer_rate) - float(old_center)
+    offset = min(max(float(offer_rate) - old_c, 0.0), LADDER_OFFSET_PCT)
     return round(max(new_c + offset, floor), 8)
 
 
@@ -1125,14 +1126,44 @@ def _split_cents(total_cents: int, n: int) -> list[int]:
     return [base + (1 if i < rem else 0) for i in range(n)]
 
 
-def plan_ladder_offers(available: float, center_rate: float, cfg: dict) -> list[tuple[float, float]]:
-    """把可用资金按阶梯拆成 [(金额, 日利率%), ...](低利率档在前)。
+def random_ladder_rates(n: int, low: float, high: float, rng=None) -> list[float]:
+    """在 [low, high] 内随机取 n 个利率。
+
+    n >= 2 时把区间等分成 n 段,每段内各随机取一个,再打乱顺序分配给各笔,
+    这样一批挂单会分散开,而不是只落在两个端点。n == 1 时在整个区间随机取一个。
+    结果四舍五入到 LADDER_RATE_DECIMALS 位小数,并夹在 [low, high] 内。
+    """
+    if n <= 0:
+        return []
+    rng = rng if rng is not None else random
+    low = float(low)
+    high = float(high)
+    if high < low:
+        high = low
+
+    def _fix(x: float) -> float:
+        return round(min(max(float(x), low), high), LADDER_RATE_DECIMALS)
+
+    if n == 1 or high - low <= 1e-12:
+        return [_fix(rng.uniform(low, high))]
+    width = (high - low) / n
+    rates = []
+    for i in range(n):
+        a = low + i * width
+        b = high if i == n - 1 else low + (i + 1) * width
+        rates.append(_fix(rng.uniform(a, b)))
+    rng.shuffle(rates)
+    return rates
+
+
+def plan_ladder_offers(available: float, center_rate: float, cfg: dict,
+                       rng=None) -> list[tuple[float, float]]:
+    """把可用资金拆成 [(金额, 日利率%), ...]。
 
     - 每笔 <= max_offer_size(1500),>= min_offer_size(150);金额按分计,余下不足 0.01 的零头留在钱包。
-    - R < 0.0265:单一利率,按 max_offer_size 均分。
-    - R >= 0.0265:资金在三档之间尽量均分。资金不够三笔各 >= 150 时减少档数:
-      只够两笔时保留中心档与下档(R-0.001),只够一笔时只挂中心档。
-    - 某一档分到的金额 > max_offer_size 时,该档再均分成多笔。
+    - R < 0.0265:单一利率 R,按 max_offer_size 均分。
+    - R >= 0.0265:笔数与原先三档阶梯相同(资金够三笔各 >= 150 时至少 3 笔,只够两笔时 2 笔,
+      只够一笔时 1 笔;单笔超过 1500 时再拆),各笔利率在 [R, R+0.001%] 内随机分散。
     """
     min_size = float(cfg.get("min_offer_size", 150))
     max_size = float(cfg.get("max_offer_size", 0)) or None
@@ -1140,22 +1171,25 @@ def plan_ladder_offers(available: float, center_rate: float, cfg: dict) -> list[
         return []
     total_cents = int(math.floor(available * 100 + 1e-6))
     min_cents = int(math.ceil(min_size * 100 - 1e-6))
-    rungs = ladder_rung_rates(center_rate, cfg)
-    k = len(rungs)
-    if k == 3:
-        fit = total_cents // max(1, min_cents)
-        if fit < 3:
-            # 中心档优先,其次下档
-            center = max(float(center_rate), offer_floor_pct(cfg))
-            lower = rungs[0]
-            if fit >= 2 and abs(lower - center) > 1e-9:
-                rungs = sorted([lower, round(center, 8)])
-            else:
-                rungs = [round(center, 8)]
-        k = len(rungs)
+    bounds = ladder_rung_rates(center_rate, cfg)
+    if len(bounds) == 1:
+        k = 1
+        if max_size:
+            k = max(1, math.ceil(total_cents / (max_size * 100) - 1e-9))
+        k = max(1, min(k, total_cents // max(1, min_cents)))
+        rate = bounds[0]
+        out: list[tuple[float, float]] = []
+        for c in _split_cents(total_cents, k):
+            if c >= min_cents:
+                out.append((c / 100, rate))
+        return out
+
+    # 沿用原先三档的笔数:先按 3 档分资金,不够三笔时减到 2 或 1,再把超过上限的档拆开。
+    fit = total_cents // max(1, min_cents)
+    k = 3 if fit >= 3 else (2 if fit >= 2 else 1)
     shares = _split_cents(total_cents, k)
-    out: list[tuple[float, float]] = []
-    for rate, cents in zip(rungs, shares):
+    amounts: list[float] = []
+    for cents in shares:
         if max_size:
             n = max(1, math.ceil(cents / (max_size * 100) - 1e-9))
         else:
@@ -1163,8 +1197,9 @@ def plan_ladder_offers(available: float, center_rate: float, cfg: dict) -> list[
         n = max(1, min(n, cents // max(1, min_cents)))
         for c in _split_cents(cents, n):
             if c >= min_cents:
-                out.append((c / 100, rate))
-    return out
+                amounts.append(c / 100)
+    rates = random_ladder_rates(len(amounts), bounds[0], bounds[1], rng=rng)
+    return list(zip(amounts, rates))
 
 
 # ----------------------------------------------------------------------------

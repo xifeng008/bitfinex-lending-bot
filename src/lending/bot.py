@@ -540,8 +540,8 @@ def offers_follow_new_rules(offers: list, cfg: dict, center_now: float | None,
     """已有未成交挂单是否已经符合新规则(用于进程重启后不再重复撤单重挂)。
 
     任一笔 > max_offer_size 或 < 保底 → 不符合。
-    当前策略中心利率 R >= 0.0265 且挂单总额足以支撑三档(>= 3 × 最小单笔)时,
-    所有挂单都必须落在 R 的阶梯档上,且至少出现两个不同的档;否则视为旧规则留下的单档挂单。
+    当前策略中心利率 R >= 0.0265 且挂单总额足以支撑三笔(>= 3 × 最小单笔)时,
+    所有挂单都必须落在 [R, R+0.001] 内;否则视为旧规则留下的挂单(例如旧下沿 R-0.001)。
     """
     max_size = float(cfg.get("max_offer_size", 0) or 0)
     floor = offer_floor_pct(cfg)
@@ -577,10 +577,10 @@ def offers_follow_new_rules(offers: list, cfg: dict, center_now: float | None,
     rungs = ladder_rung_rates(center, cfg)
     min_size = float(cfg.get("min_offer_size", 150))
     if len(rungs) > 1 and total >= 3 * min_size - 1e-9:
-        if not all(any(abs(r - x) <= 1e-6 for x in rungs) for r in rates):
-            return False
-        distinct = {round(r, 6) for r in rates}
-        if len(distinct) < 2:
+        # 新分散规则:每笔都应落在 [R, R+0.001] 内。旧三档的 R-0.001 在区间外,会被撤掉重挂。
+        # 随机结果可能碰巧相同,所以不要求出现两个不同利率。
+        lo, hi = rungs[0], rungs[-1]
+        if not all(lo - 1e-6 <= r <= hi + 1e-6 for r in rates):
             return False
     return True
 
@@ -589,9 +589,9 @@ def infer_ladder_center(oid: int, rate_now: float, offers: list, cfg: dict) -> f
     """推断这笔挂单所属阶梯的中心利率 R;它不是阶梯的一部分时返回 None。
 
     优先用本进程记录的 OFFER_CENTER。进程重启后记录丢失,改为看簿上其它挂单:
-    候选中心 = 自身利率、自身利率 + 0.001、自身利率 - 0.001;候选须 >= 0.0265(才会有阶梯),
-    且自身利率是它的某一档;选能解释最多其它挂单利率的候选,平手时优先自身利率。
-    没有任何其它挂单落在候选的其它档上时,视为单档挂单。
+    若自身与其它挂单的利率跨度不超过 0.001%,且最高利率 >= 0.0265%,
+    则把中心估为 最高利率 - 0.001%(分散区间的下沿不会高于这个估计太多),
+    并要求自身落在该估计中心的 [R, R+0.001] 内。没有其它挂单落在同一跨度内时,视为单档挂单。
     """
     known = OFFER_CENTER.get(oid)
     if known is not None:
@@ -605,17 +605,18 @@ def infer_ladder_center(oid: int, rate_now: float, offers: list, cfg: dict) -> f
                 others.append(float(o[O_RATE]) * 100)
         except (TypeError, ValueError, IndexError):
             continue
-    best = None
-    best_score = 0
-    for cand in (rate_now, rate_now + 0.001, rate_now - 0.001):
-        rungs = ladder_rung_rates(cand, cfg)
-        if len(rungs) <= 1 or ladder_rung_index(rate_now, cand, cfg) is None:
-            continue
-        score = sum(1 for x in others
-                    if abs(x - rate_now) > 1e-6 and any(abs(x - y) <= 1e-6 for y in rungs))
-        if score > best_score:
-            best, best_score = round(cand, 8), score
-    return best
+    group = [rate_now] + [x for x in others if abs(x - rate_now) <= 0.001 + 1e-6]
+    if len(group) < 2:
+        return None
+    lo, hi = min(group), max(group)
+    if hi - lo > 0.001 + 1e-6:
+        return None
+    cand = round(hi - 0.001, 8)
+    if len(ladder_rung_rates(cand, cfg)) <= 1:
+        return None
+    if ladder_rung_index(rate_now, cand, cfg) is None:
+        return None
+    return cand
 
 
 def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,

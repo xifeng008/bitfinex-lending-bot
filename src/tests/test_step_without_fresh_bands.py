@@ -3,6 +3,7 @@
 执行: python -m pytest -q
 """
 from __future__ import annotations
+from conftest import assert_scattered
 
 import json
 import time
@@ -198,7 +199,7 @@ def test_new_funds_still_start_at_frr_when_not_fresh(mode):
     assert len(rates) == 9  # 11072.88 按单笔 1500 拆成 8 份,再按阶梯三档
     assert all(float(s["amount"]) <= 1500 for s in client.submitted)
     # 模式 B 起挂不再跟 FRR:深度价低或取不到时起挂 0.035,阶梯 0.034 / 0.035 / 0.036
-    assert all(any(r == pytest.approx(x, abs=1e-7) for x in (0.034, 0.035, 0.036)) for r in rates)
+    assert_scattered(rates, 0.035)  # 模式 B 起挂 0.035,分散在 [0.035, 0.036]
 
 
 @pytest.mark.parametrize("mode", ["cached", "none"])

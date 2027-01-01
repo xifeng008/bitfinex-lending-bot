@@ -43,14 +43,16 @@ def test_period_never_exceeds_max_period_days():
 
 
 def test_pick_period_follows_rate_bands():
-    # 用户规则(2027-01-01)2 档:<=0.030(含)→ 2;>0.030 → 120。CFG 的 max_period_days=30 会把 120 压回 30
+    # 用户规则(2027-01-01 13:58)2 档:<0.029 → 2;>=0.029(含)→ 120。CFG 的 max_period_days=30 会把 120 压回 30
     assert pick_period(0.05, market=2, spike_rate_pct=0.03, cfg=CFG) == 30
-    assert pick_period(0.03, market=2, spike_rate_pct=0.0, cfg=CFG) == 2   # 边界 0.03 含在 2 天
+    assert pick_period(0.03, market=2, spike_rate_pct=0.0, cfg=CFG) == 30   # 0.03 >= 0.029 → 120,被上限 30 压回
     c120 = dict(CFG, max_period_days=120)
-    assert pick_period(0.03, market=2, spike_rate_pct=0.0, cfg=c120) == 2
+    assert pick_period(0.03, market=2, spike_rate_pct=0.0, cfg=c120) == 120
+    assert pick_period(0.029, market=2, spike_rate_pct=0.0, cfg=c120) == 120  # 刚好 0.029 → 120
+    assert pick_period(0.028999, market=2, spike_rate_pct=0.0, cfg=c120) == 2
     assert pick_period(0.0300001, market=2, spike_rate_pct=0.0, cfg=c120) == 120
     assert pick_period(0.036, market=2, spike_rate_pct=0.0, cfg=c120) == 120
-    assert pick_period(0.0299, market=30, spike_rate_pct=0.03, cfg=CFG) == 2
+    assert pick_period(0.0299, market=30, spike_rate_pct=0.03, cfg=CFG) == 30  # >= 0.029 → 120,上限 30
     assert pick_period(0.026, market=30, spike_rate_pct=0.03, cfg=CFG) == 2  # 边界 0.026
     assert pick_period(0.0259, market=30, spike_rate_pct=0.03, cfg=CFG) == 2
     assert pick_period(0.025, market=30, spike_rate_pct=0.03, cfg=CFG) == 2
@@ -62,8 +64,8 @@ def test_pick_period_follows_rate_bands():
         assert pick_period(0.028, market=m, spike_rate_pct=0.0, cfg=CFG) == 2
         assert pick_period(0.028, market=m, spike_rate_pct=0.01, cfg=CFG) == 2
     # 浮点误差不跨档
-    assert pick_period(0.03 - 1e-12, market=30, spike_rate_pct=0, cfg=CFG) == 2
-    assert pick_period(0.03 + 1e-12, market=30, spike_rate_pct=0, cfg=CFG) == 2
+    assert pick_period(0.029 - 1e-12, market=30, spike_rate_pct=0, cfg=CFG) == 30  # 1e-12 在浮点容忍内,视为刚好 0.029
+    assert pick_period(0.029 + 1e-12, market=30, spike_rate_pct=0, cfg=CFG) == 30
     assert pick_period(0.026 - 1e-12, market=30, spike_rate_pct=0, cfg=CFG) == 2
     # clamp_period 不会把 7/2 压回 30,上限仍生效
     assert clamp_period(7) == 7 and clamp_period(2) == 2
@@ -597,7 +599,7 @@ def test_plan_new_offers_period_follows_submitted_rate_bands():
     """新单天期跟随实际挂出的利率(FRR 阶梯)。"""
     base = dict(STEP, switch_to_short_after_minutes=0, max_period_days=120)
     for rate, want in [(0.08, 120), (0.07, 120), (0.0699, 120), (0.046, 120), (0.0459, 120), (0.045, 120), (0.036, 120),
-                       (0.0359, 120), (0.03335, 120), (0.0300001, 120), (0.03, 2), (0.0299, 2), (0.029, 2), (0.026, 2),
+                       (0.0359, 120), (0.03335, 120), (0.0300001, 120), (0.03, 120), (0.0299, 120), (0.029, 120), (0.028999, 2), (0.026, 2),
                        (0.0259, 2), (0.025, 2), (0.024, 2), (0.0239, 2), (0.02, 2)]:
         cfg = dict(base, preferred_daily_rate_pct=rate, min_daily_rate_pct=0.0,
                    absolute_min_daily_rate_pct=0.0)
