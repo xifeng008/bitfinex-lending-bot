@@ -81,9 +81,9 @@ def test_depth_none_when_empty_or_only_borrower_bids():
 
 
 def test_depth_targets_differ_by_currency():
-    assert USD["ask_depth_target"] == 250000
-    assert UST["ask_depth_target"] == 250000
-    # 同一本书:累计 8 万、18 万、88 万 → USD、UST 25 万都在 0.028
+    assert USD["ask_depth_target"] == 350000
+    assert UST["ask_depth_target"] == 350000
+    # 同一本书:累计 8 万、18 万、88 万 → USD、UST 35 万都在 0.028
     book = [_row(0.00020, 80000), _row(0.00024, 100000), _row(0.00028, 700000)]
     assert ask_depth_rate_from_book(book, UST["ask_depth_target"]) == pytest.approx(0.028)
     assert ask_depth_rate_from_book(book, USD["ask_depth_target"]) == pytest.approx(0.028)
@@ -296,7 +296,7 @@ DEPTH_BOOK_USD = [
 def test_bot_new_funds_start_at_max_of_depth_and_frr():
     c = FakeClient(book=DEPTH_BOOK_USD, frr=0.00029, available=1000)
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
-    # USD 25 万深度:0.028 档即达标 → 深度价 0.028 <= 0.035 → 起挂 0.035;FRR 不再拉高或压低
+    # USD 35 万深度:0.031 档才达标 → 深度价 0.031 <= 0.035 → 起挂 0.035;FRR 不再拉高或压低
     assert len(_rates(c)) == 3 and assert_scattered(_rates(c), 0.035) is None
     assert _periods(c) == [120, 120, 120]
 
