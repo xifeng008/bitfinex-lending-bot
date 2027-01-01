@@ -118,5 +118,5 @@ def test_each_rung_uses_its_own_period():
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
     subs = _submitted(c)
     assert [r for _, r, _ in subs] == [pytest.approx(0.034), pytest.approx(0.035), pytest.approx(0.036)]
-    assert [p for _, _, p in subs] == [30, 30, 60]
+    assert [p for _, _, p in subs] == [120, 120, 120]
     assert all(a <= 1500 for a, _, _ in subs)

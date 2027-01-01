@@ -115,8 +115,8 @@ def test_dust_merge_keeps_decayed_rate_not_frr():
     rate_pct = cancelled_rate
     assert rate_pct < frr_plan_rate
     assert abs(rate_pct - 0.0319) < 1e-12
-    assert period_for_rate(rate_pct) == 30
-    assert pick_period(rate_pct, 30, 0.05, STEP) == 30
+    assert period_for_rate(rate_pct) == 120  # 0.0319 > 0.030 → 120 天
+    assert pick_period(rate_pct, 30, 0.05, STEP) == 30  # STEP 的 max_period_days=30 封顶
     assert period_for_rate(0.029) == 2
     assert pick_period(0.029, 30, 0.05, STEP) == 2
 

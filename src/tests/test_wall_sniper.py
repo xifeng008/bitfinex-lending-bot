@@ -646,7 +646,7 @@ def test_rescan_reanchors_up_when_wall_moves_up_after_15_minutes():
     c = FakeClient(offers=[_offer(1, 0.0270, 16, now, period=3)], book=MOVED_UP, frr=0.00036)
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
     assert c.cancelled == [1]
-    assert _submitted(c) == [(166.67, pytest.approx(0.0280), 2), (166.67, pytest.approx(0.0290), 2), (166.66, pytest.approx(0.0300), 30)]
+    assert _submitted(c) == [(166.67, pytest.approx(0.0280), 2), (166.67, pytest.approx(0.0290), 2), (166.66, pytest.approx(0.0300), 2)]
 
 
 def test_rescan_reanchors_down_when_wall_moves_down_after_15_minutes():
@@ -740,10 +740,11 @@ def test_new_period_tiers():
     assert period_for_rate(0.0259) == 2
     assert period_for_rate(0.0260) == 2
     assert period_for_rate(0.0299) == 2
-    assert period_for_rate(0.0300) == 30
-    assert period_for_rate(0.0359) == 30
-    assert period_for_rate(0.0360) == 60
-    assert period_for_rate(0.0450) == 60
+    assert period_for_rate(0.0300) == 2
+    assert period_for_rate(0.0300001) == 120
+    assert period_for_rate(0.0359) == 120
+    assert period_for_rate(0.0360) == 120
+    assert period_for_rate(0.0450) == 120
     assert period_for_rate(0.0460) == 120
     assert period_for_rate(0.0700) == 120
 
@@ -1009,7 +1010,7 @@ def test_dead_wall_timeout_steps_down_from_current_rate_not_depth(capsys):
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
     assert c.cancelled == [1]
     assert _live_rates(c) == [pytest.approx(0.0372)]  # 0.0380 - 0.0008,不是深度价 0.039 或 0.032
-    assert _live_periods(c) == [60]
+    assert _live_periods(c) == [120]
     assert bot.DEAD_WALL_FRONT["USD"] == pytest.approx(0.0380)
     assert "死墙超时释放,从当前利率直接降价" in capsys.readouterr().out
 

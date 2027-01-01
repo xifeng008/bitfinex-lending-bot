@@ -126,7 +126,7 @@ def test_offer_aged_over_2h_steps_down_regardless_of_bands_mode(mode):
     _run(client)
     assert client.cancelled == [1]
     assert _submitted_rates(client) == [pytest.approx(0.0351751, abs=1e-7)]
-    assert int(client.submitted[0]["period"]) == 30
+    assert int(client.submitted[0]["period"]) == 120  # 0.0351751 > 0.030 → 120 天
 
 
 @pytest.mark.parametrize("mode", ["cached", "none"])

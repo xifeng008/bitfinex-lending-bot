@@ -98,10 +98,11 @@ def split_amount(available: float, cfg: dict) -> list[float]:
     return [chunk] * n if chunk >= min_size else []
 
 
-# 用户规则(2026-12-30):天期按挂单自己的日利率%分 4 档
-PERIOD_BAND_120_PCT = 0.046   # >= 0.046%/日 → 120 天
-PERIOD_BAND_60_PCT = 0.036    # 0.036 ~ 0.046%/日(不含 0.046)→ 60 天
-PERIOD_BAND_30_PCT = 0.030    # 0.030 ~ 0.036%/日(不含 0.036)→ 30 天;低于 0.030 → 2 天
+# 用户规则(2027-01-01):天期按挂单自己的日利率%分 2 档
+PERIOD_LONG_ABOVE_PCT = 0.030  # > 0.030%/日 → 120 天;<= 0.030%/日(含刚好 0.030)→ 2 天
+PERIOD_BAND_120_PCT = PERIOD_LONG_ABOVE_PCT  # 兼容旧名
+PERIOD_BAND_60_PCT = 0.036    # 兼容旧名,不再用于天期分档
+PERIOD_BAND_30_PCT = PERIOD_LONG_ABOVE_PCT  # 兼容旧名
 PERIOD_BAND_3_PCT = 0.026     # 兼容旧名,不再用于天期分档
 PERIOD_BAND_4_PCT = PERIOD_BAND_3_PCT      # 兼容旧名
 PERIOD_BAND_LONG_PCT = PERIOD_BAND_30_PCT  # 兼容旧名
@@ -110,14 +111,10 @@ _BAND_EPS = 1e-9              # 浮点误差容忍,避免 0.0299999999 被判到
 
 
 def period_for_rate(rate_pct: float) -> int:
-    """按挂单自身日利率%(每日)决定天期:>=0.046 → 120;>=0.036 → 60;>=0.030 → 30;否则 2。"""
+    """按挂单自身日利率%(每日)决定天期:>0.030 → 120;<=0.030(含刚好 0.030)→ 2。"""
     rate = float(rate_pct)
-    if rate >= PERIOD_BAND_120_PCT - _BAND_EPS:
-        return 120
-    if rate >= PERIOD_BAND_60_PCT - _BAND_EPS:
-        return 60
-    if rate >= PERIOD_BAND_30_PCT - _BAND_EPS:
-        return 30
+    if rate > PERIOD_LONG_ABOVE_PCT + _BAND_EPS:
+        return MAX_PERIOD_DAYS
     return MIN_PERIOD_DAYS
 
 
