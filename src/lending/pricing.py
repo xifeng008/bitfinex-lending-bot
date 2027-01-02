@@ -755,7 +755,7 @@ DEFAULT_SNIPER_PCT = 0.0  # 狙击仓已取消:默认 100% 主仓
 DEFAULT_WALL_BUCKET_STEP_PCT = 0.001
 DEFAULT_WALL_BASE_AMOUNT = 800_000.0
 DEFAULT_WALL_CONFIRM_AMOUNT = 600_000.0
-DEFAULT_WALL_DIRECT_FRONT_MIN_AMOUNT = 1_500_000.0  # 第一阶段基础墙 >= 此金额且 >= 保底时,直接以基础墙为目标墙
+DEFAULT_WALL_DIRECT_FRONT_MIN_AMOUNT = 1_000_000.0  # 第一阶段基础墙 >= 此金额且 >= 保底时,直接以基础墙为目标墙
 DEFAULT_WALL_VACUUM_MAX_AMOUNT = 20_000.0  # 仅作记录:真空桶 < 20,000,仍计入累计但不能作为落点
 DEFAULT_WALL_VACUUM_CONSECUTIVE = 3
 DEFAULT_WALL_VACUUM_TARGET_AMOUNT = 100_000.0  # 旧真空区规则已取消,不再使用
@@ -851,7 +851,7 @@ def mode_a_scan(book: list, cfg: dict) -> dict:
     floor_bucket = wall_bucket_key(absolute_floor_pct(cfg), step)
     cap_bucket = wall_bucket_key(_cfg_float(cfg, "wall_stage2_max_rate_pct", DEFAULT_WALL_STAGE2_MAX_RATE_PCT), step)
     res["cap_bucket"] = cap_bucket
-    # 第一阶段也受 0.045% 上限约束:最近的基础墙 > 0.045% 时(无论是否 >= 1.5M 巨型墙),放弃模式 A,走模式 B。
+    # 第一阶段也受 0.045% 上限约束:最近的基础墙 > 0.045% 时(无论是否 >= 1M 巨型墙),放弃模式 A,走模式 B。
     if base > cap_bucket:
         res["reason"] = f"第一阶段基础墙 {wall_bucket_rate(base, step):.3f}% 高于 0.045% 上限,放弃模式 A"
         return res
