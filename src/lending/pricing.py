@@ -755,6 +755,7 @@ DEFAULT_SNIPER_PCT = 0.0  # 狙击仓已取消:默认 100% 主仓
 DEFAULT_WALL_BUCKET_STEP_PCT = 0.001
 DEFAULT_WALL_BASE_AMOUNT = 800_000.0
 DEFAULT_WALL_CONFIRM_AMOUNT = 600_000.0
+DEFAULT_WALL_CUM_BASE_AMOUNT = 1_000_000.0  # 2027-01-02:第一阶段从最低利率累计卖盘达此金额,也作为基础墙
 DEFAULT_WALL_DIRECT_FRONT_MIN_AMOUNT = 1_000_000.0  # 第一阶段基础墙 >= 此金额且 >= 保底时,直接以基础墙为目标墙
 DEFAULT_WALL_VACUUM_MAX_AMOUNT = 20_000.0  # 仅作记录:真空桶 < 20,000,仍计入累计但不能作为落点
 DEFAULT_WALL_VACUUM_CONSECUTIVE = 3
@@ -819,6 +820,8 @@ def mode_a_scan(book: list, cfg: dict) -> dict:
     """模式 A 两阶段扫描。返回诊断字典:
 
     base_bucket / base_amount:第一阶段找到的最近基础墙(没有则 None)
+    base_cum_amount:从最低利率累计到基础墙(含)的卖盘金额
+    base_trigger:"single"(单桶达标) / "cum"(累计卖盘达标)
     start_bucket:第二阶段起点 = max(base_bucket + 1, 保底所在桶)
     target_bucket / target_rate:目标墙(没有则 None)
     path:"direct"(第一阶段巨型墙直接插队) / "normal"(厚盘累计达标) / "vacuum"(真空区后第一档 >= 真空目标) / None
@@ -827,27 +830,39 @@ def mode_a_scan(book: list, cfg: dict) -> dict:
     """
     step = wall_bucket_step_pct(cfg)
     base_need = _cfg_float(cfg, "wall_base_amount", DEFAULT_WALL_BASE_AMOUNT)
+    cum_need = _cfg_float(cfg, "wall_cum_base_amount", DEFAULT_WALL_CUM_BASE_AMOUNT)
     confirm_need = _cfg_float(cfg, "wall_confirm_amount", DEFAULT_WALL_CONFIRM_AMOUNT)
     vac_max = _cfg_float(cfg, "wall_vacuum_max_amount", DEFAULT_WALL_VACUUM_MAX_AMOUNT)
     vac_n = max(1, int(_cfg_float(cfg, "wall_vacuum_consecutive_buckets", DEFAULT_WALL_VACUUM_CONSECUTIVE)))
     vac_target = _cfg_float(cfg, "wall_vacuum_target_amount", DEFAULT_WALL_VACUUM_TARGET_AMOUNT)
     res = {"base_bucket": None, "base_amount": None, "base_rate": None, "start_bucket": None,
            "target_bucket": None, "target_rate": None, "path": None, "vacuum_at": None,
-           "cum_at_target": None, "reason": ""}
+           "cum_at_target": None, "reason": "", "base_cum_amount": None, "base_trigger": None}
     buckets = ask_bucket_amounts(book, step) if isinstance(book, list) else {}
     if not buckets or base_need <= 0:
         res["reason"] = "无卖盘或模式 A 关闭"
         return res
-    # 第一阶段:最近(利率最低)的桶,合计 >= base_wall_amount。低于保底也只是跳过,不放弃模式 A。
+    # 第一阶段:最近(利率最低)的桶,单桶合计 >= wall_base_amount,或从最低利率累计卖盘 >= wall_cum_base_amount。
+    # 低于保底也只是跳过,不放弃模式 A。
+    direct_need = _cfg_float(cfg, "wall_direct_front_min_amount", DEFAULT_WALL_DIRECT_FRONT_MIN_AMOUNT)
     base = None
+    base_cum = 0.0
     for k in sorted(buckets):
-        if buckets[k] >= base_need - 1e-9:
+        base_cum += buckets[k]
+        if buckets[k] >= base_need - 1e-9 or (cum_need > 0 and base_cum >= cum_need - 1e-9):
             base = k
             break
     if base is None:
         res["reason"] = f"没有任何 0.001% 桶合计 >= {base_need:,.0f}"
+        if cum_need > 0:
+            res["reason"] += f",且累计卖盘 {base_cum:,.0f} < {cum_need:,.0f}"
+            res["base_cum_amount"] = base_cum
         return res
+    single_direct = direct_need > 0 and buckets[base] >= direct_need - 1e-9
+    cum_trigger = cum_need > 0 and base_cum >= cum_need - 1e-9 and not single_direct
     res["base_bucket"], res["base_amount"], res["base_rate"] = base, buckets[base], wall_bucket_rate(base, step)
+    res["base_cum_amount"] = base_cum
+    res["base_trigger"] = "cum" if cum_trigger else "single"
     floor_bucket = wall_bucket_key(absolute_floor_pct(cfg), step)
     cap_bucket = wall_bucket_key(_cfg_float(cfg, "wall_stage2_max_rate_pct", DEFAULT_WALL_STAGE2_MAX_RATE_PCT), step)
     res["cap_bucket"] = cap_bucket
@@ -867,10 +882,13 @@ def mode_a_scan(book: list, cfg: dict) -> dict:
         return res
     # 巨型墙直接插队:基础墙 >= 保底且金额 >= wall_direct_front_min_amount 时,基础墙本身就是目标墙,不进入第二阶段。
     # 基础墙低于保底时仍跳过,从保底桶进入第二阶段。
-    direct_need = _cfg_float(cfg, "wall_direct_front_min_amount", DEFAULT_WALL_DIRECT_FRONT_MIN_AMOUNT)
-    if direct_need > 0 and base >= floor_bucket and buckets[base] >= direct_need - 1e-9:
+    if base >= floor_bucket and single_direct:
         res.update(target_bucket=base, target_rate=wall_bucket_rate(base, step), path="direct",
                    cum_at_target=buckets[base], reason="巨型墙直接插队")
+        return res
+    if base >= floor_bucket and cum_trigger:
+        res.update(target_bucket=base, target_rate=wall_bucket_rate(base, step), path="direct",
+                   cum_at_target=base_cum, reason=f"累计卖盘达 {cum_need:,.0f} 直接插队")
         return res
     start = max(base + 1, floor_bucket)
     res["start_bucket"] = start

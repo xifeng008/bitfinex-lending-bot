@@ -714,10 +714,16 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
         else:
             stage1 = (f"第一阶段:基础墙桶 {scan['base_rate']:.3f}%/日"
                       f"(金额 {scan['base_amount']:,.0f})")
+            if scan.get("base_trigger") == "cum":
+                stage1 += (f",累计卖盘触发(从最低利率累计至该桶 "
+                           f"{scan['base_cum_amount']:,.0f} >= wall_cum_base_amount)")
             if scan["start_bucket"] is not None:
                 stage1 += f",第二阶段从 {scan['start_bucket'] * step:.3f}% 起向上扫"
         if wall is not None:
-            if scan["path"] == "direct":
+            if scan["path"] == "direct" and scan.get("base_trigger") == "cum":
+                stage2 = (f"{scan['reason']}:累计卖盘 {scan['base_cum_amount']:,.0f},"
+                          f"直接以基础墙桶 {scan['target_rate']:.3f}%/日 为目标墙,不进入第二阶段")
+            elif scan["path"] == "direct":
                 stage2 = (f"巨型墙直接插队:基础墙金额 {scan['base_amount']:,.0f} "
                           f">= wall_direct_front_min_amount,直接以基础墙桶 {scan['target_rate']:.3f}%/日 为目标墙,不进入第二阶段")
             elif scan["path"] == BELOW_FLOOR_FILL_PATH:

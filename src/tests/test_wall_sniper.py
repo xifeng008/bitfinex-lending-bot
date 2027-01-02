@@ -168,6 +168,7 @@ def test_config_has_wall_and_sniper_params():
         assert "wall_threshold_amount" not in c
     assert USD["wall_base_amount"] == 800000 and USD["wall_confirm_amount"] == 250000
     assert USD["wall_direct_front_min_amount"] == 1000000 and UST["wall_direct_front_min_amount"] == 1000000
+    assert USD["wall_cum_base_amount"] == 1000000 and UST["wall_cum_base_amount"] == 1000000
     assert UST["wall_base_amount"] == 400000 and UST["wall_confirm_amount"] == 250000
 
 
@@ -214,10 +215,10 @@ def test_buckets_sum_across_periods_and_fine_rates_within_bucket():
 # ---------------------------------------------------------------- stage 1
 
 def test_stage1_base_wall_thresholds_differ_by_currency():
-    book = [_row(0.0250, 790_000), _row(0.0270, 300_000), _row(0.0280, 300_000)]
+    book = [_row(0.0250, 790_000), _row(0.0270, 100_000), _row(0.0280, 100_000)]  # 累计 < 100 万
     ust = mode_a_scan(book, UST)
     assert ust["base_rate"] == pytest.approx(0.025)
-    # UST: 从 0.026 起累计,0.027 300k >= 300k → 目标 0.027
+    # UST: 从 0.026 起向上扫,0.027 100k >= 50k → 目标 0.027
     assert ust["target_rate"] == pytest.approx(0.027) and ust["path"] == "normal"
     usd = mode_a_scan(book, USD)
     assert usd["base_bucket"] is None  # 没有任何桶 >= 80 万
@@ -232,7 +233,7 @@ def test_stage1_base_wall_inclusive_threshold():
 
 
 def test_no_base_wall_falls_back_to_mode_b():
-    book = [_row(0.0220, 300_000), _row(0.0260, 390_000), _row(0.0300, 700_000)]
+    book = [_row(0.0220, 100_000), _row(0.0260, 190_000), _row(0.0300, 700_000)]  # 累计 99 万 < 100 万
     assert mode_a_target(book, UST) is None
     assert mode_a_target(book, USD) is None
     c = FakeClient(book=book, frr=0.00036, available=1000, credits=CAPITAL_CREDITS)
@@ -917,7 +918,7 @@ def test_mode_b_start_follows_depth_only_above_0030():
 def test_mode_b_step_down_clamps_to_live_depth():
     now = time.time() * 1000
     # 不再夹深度价:0.0360 - 0.0008 = 0.0352,即使深度价 0.0355 更高
-    book = [_row(0.0200, 100_000), _row(0.0355, 999_999)]  # USD 35 万深度在 0.0355
+    book = [_row(0.0200, 100_000), _row(0.0355, 899_999)]  # USD 35 万深度在 0.0355;单桶 >= 80 万,累计 < 100 万
     c = FakeClient(offers=[_offer(1, 0.0360, 31, now)], book=book, frr=0.0003)
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
     assert _rates(c) == [pytest.approx(0.0352)]
@@ -932,7 +933,7 @@ def _p2_truncated_small():
 
 
 def test_depth_uses_p3_when_p2_truncated_and_below_1_5m(capsys):
-    p3 = [_row(0.0310, 400_000), _row(0.0320, 400_000), _row(0.0330, 400_000), _row(0.0340, 400_000)]  # 各档 < 100 万,无模式 A 墙;累计 160 万 → 0.034
+    p3 = [_row(0.0310, 350_000), _row(0.0320, 200_000), _row(0.0330, 200_000), _row(0.0340, 200_000)]  # 各档 < 80 万,累计 95 万 < 100 万,无模式 A 墙
     c = FakeClient(book=_p2_truncated_small(), frr=0.0009, available=500)
     c.book_p3 = p3
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
