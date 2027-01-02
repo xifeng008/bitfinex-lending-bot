@@ -768,6 +768,7 @@ function diffInfo(weighted, frrDaily) {
 }
 
 function renderFrrCompare(d) {
+  rememberDepthScroll();
   const card = document.getElementById("frrCard");
   const box = document.getElementById("frrCompare");
   if (!card || !box) return;
@@ -778,9 +779,6 @@ function renderFrrCompare(d) {
   box.innerHTML = `<div class="frr-cmp-grid">` + d._parts.map(p => {
     const name = displayCcy(p.key);
     const frrDaily = p.frr && Number(p.frr.daily_pct) > 0 ? Number(p.frr.daily_pct) : null;
-    const amt = p.frr && p.frr.amount_available != null ? Number(p.frr.amount_available) : null;
-    const offers = p.offerList || [];
-    const offerTotal = offers.reduce((s, o) => s + (Number(o.amount) || 0), 0);
     const di = diffInfo(p.weighted, frrDaily);
     return `<div class="frr-cmp">
       <div class="frr-cmp-h">${ccyTag(p.key)}<span>${esc(name)} FRR</span></div>
@@ -790,9 +788,8 @@ function renderFrrCompare(d) {
         <div><dt>在贷加权</dt><dd>${p.weighted != null ? p.weighted.toFixed(4) + "%/日" : "–"}</dd></div>
         <div><dt>相对 FRR</dt><dd class="${di.cls}">${esc(di.text)}</dd></div>
         <div><dt>在贷金额</dt><dd>${esc(maskAmt(p.lent, 2))}</dd></div>
-        <div><dt>挂单 / 闲置</dt><dd>${esc(maskAmt(offerTotal, 0))} / ${esc(maskAmt(p.available, 0))}</dd></div>
-        <div><dt>FRR 可借量</dt><dd>${amt != null && isFinite(amt) ? fmt(amt, 0) : "–"}</dd></div>
       </dl>
+      <div class="frr-depth" data-depth-ccy="${esc(p.key)}"></div>
     </div>`;
   }).join("") + `</div>`;
 }
@@ -844,12 +841,72 @@ function renderMarketCards(d, unit) {
         gaugeEl.innerHTML = "";
       }
     }
-    const amtAvail = frr && frr.amount_available != null ? Number(frr.amount_available) : null;
-    set("frrAmount", amtAvail != null && isFinite(amtAvail) ? `${fmt(amtAvail, 0)} ${esc(unit)}` : "–");
   }
 
   lastPosCtx = { d, unit };
   renderPositionCard(d, unit);
+}
+
+// ===== 挂单深度(USDT / USD 公开资金盘卖盘,按 0.002%/日 分档)=====
+const DEPTH_CCYS = ["UST", "USD"];
+function depthRateLabel(pct) {
+  return Number(pct).toFixed(3) + "%";
+}
+function depthTableHtml(ccy, snap) {
+  const head = `<div class="depth-ccy-h">${ccyTag(ccy)}<span>${esc(displayCcy(ccy))} 挂单</span></div>`;
+  if (!snap || snap.ok !== true || !Array.isArray(snap.buckets) || !snap.buckets.length) {
+    return `<div class="depth-col" data-ccy="${esc(ccy)}">${head}<div class="depth-empty">深度暂不可用</div></div>`;
+  }
+  const rows = snap.buckets.slice().sort((a, b) => Number(a.rate_pct) - Number(b.rate_pct));
+  const maxAmt = rows.reduce((m, b) => Math.max(m, Number(b.amount) || 0), 0);
+  const body = rows.map(b => {
+    const amt = Number(b.amount) || 0;
+    const w = maxAmt > 0 ? Math.max(2, amt / maxAmt * 100) : 0;
+    return `<tr>
+      <td class="depth-rate"><i class="depth-bar" style="width:${w.toFixed(1)}%"></i><span>${esc(depthRateLabel(b.rate_pct))}</span></td>
+      <td>${esc(fmt(amt, 0))}</td>
+      <td>${esc(fmt(Number(b.cumulative) || 0, 0))}</td>
+    </tr>`;
+  }).join("");
+  const total = snap.total != null ? Number(snap.total) : Number(rows[rows.length - 1].cumulative) || 0;
+  return `<div class="depth-col" data-ccy="${esc(ccy)}">${head}
+    <div class="depth-scroll">
+      <table class="depth-table">
+        <thead><tr><th>利率档</th><th>挂单量</th><th>累计</th></tr></thead>
+        <tbody>${body}</tbody>
+      </table>
+    </div>
+    <div class="depth-foot"><span>合计</span><span>${esc(fmt(total, 0))}</span></div>
+  </div>`;
+}
+const depthScrollPositions = {};
+function rememberDepthScroll() {
+  document.querySelectorAll("#frrCard .depth-col[data-ccy]").forEach(col => {
+    const sc = col.querySelector(".depth-scroll");
+    if (sc) depthScrollPositions[col.dataset.ccy] = sc.scrollTop;
+  });
+}
+function renderDepth() {
+  rememberDepthScroll();
+  const fallback = document.getElementById("depthGrid");
+  const compare = document.getElementById("frrCompare");
+  if (!fallback || !compare) return;
+  const depth = payload && payload.funding_depth && typeof payload.funding_depth === "object" ? payload.funding_depth : null;
+  const ccys = depth && depth.currencies && typeof depth.currencies === "object" ? depth.currencies : {};
+  // 单币种筛选时，两种币的深度仍显示在同一张 FRR 卡片内
+  const slots = compare.hidden ? [] : Array.from(compare.querySelectorAll(".frr-depth[data-depth-ccy]"));
+  const remaining = [];
+  DEPTH_CCYS.forEach(c => {
+    const slot = slots.find(el => el.dataset.depthCcy === c);
+    if (slot) slot.innerHTML = depthTableHtml(c, ccys[c]);
+    else remaining.push(depthTableHtml(c, ccys[c]));
+  });
+  fallback.hidden = remaining.length === 0;
+  fallback.innerHTML = remaining.join("");
+  document.querySelectorAll("#frrCard .depth-col[data-ccy]").forEach(col => {
+    const sc = col.querySelector(".depth-scroll");
+    if (sc && depthScrollPositions[col.dataset.ccy]) sc.scrollTop = depthScrollPositions[col.dataset.ccy];
+  });
 }
 
 function sortArrow(key) {
@@ -1556,6 +1613,7 @@ function render(force) {
   if (d && !d.error) {
     renderOverview(d, unit);
   }
+  renderDepth();
   renderStatus();
 }
 

@@ -29,6 +29,7 @@ import requests
 
 from lending.bfx import Bitfinex, SCRIPT_DIR, load_dotenv
 from lending.dashboard import summary
+from lending.depth_book import funding_depth_snapshot
 
 # 本机 / Actions 产出目录(已 gitignore;由 Actions 上传为 Pages artifact,不再提交进仓库)
 DASHBOARD = SCRIPT_DIR / "dashboard"
@@ -315,6 +316,12 @@ def main() -> int:
         "currencies": currencies,
         "runs": runs,
     }
+    # 公开资金盘挂单深度(USDT / USD,按 0.002%/日 分档):失败只标记不可用,不影响其余看板
+    try:
+        payload["funding_depth"] = funding_depth_snapshot()
+    except Exception as exc:  # noqa: BLE001
+        print(f"取挂单深度失败 — {exc}")
+        payload["funding_depth"] = {"bucket_pct": 0.002, "currencies": {}}
 
     DASHBOARD.mkdir(exist_ok=True)
     sync_pages_assets()
