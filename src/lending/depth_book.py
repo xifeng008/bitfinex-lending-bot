@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""看板「挂单深度」:公开资金盘卖盘(出借挂单)按 0.002%/日 分档。
+"""看板「挂单深度」:公开资金盘卖盘(出借挂单)按 0.01%/日 分档。
 
 只读公开接口,不参与挂单策略。
 """
@@ -13,7 +13,8 @@ import requests
 
 BOOK_BASE = "https://api-pub.bitfinex.com/v2/book"
 BOOK_LEN = 250
-BUCKET_PCT = Decimal("0.002")
+BUCKET_PCT = Decimal("0.01")
+MAX_BUCKET_PCT = Decimal("0.06")
 DEPTH_SYMBOLS = {"UST": "fUST", "USD": "fUSD"}
 # 聚合精度会把利率向上取整到固定步长(以日利率% 计):P2 约 0.0001,P3 约 0.001。
 # 只接上「利率 > 上一层最高利率 + 步长」的档位,避免接缝处重复计算。
@@ -62,6 +63,9 @@ def bucket_asks(levels: list[tuple[float, float]]) -> list[dict]:
     sums: dict[Decimal, float] = {}
     for rate, amount in levels:
         key = bucket_start_pct(rate)
+        # 最高显示 0.06% 档:[0.06%, 0.07%)
+        if key > MAX_BUCKET_PCT:
+            continue
         sums[key] = sums.get(key, 0.0) + amount
     rows: list[dict] = []
     cum = 0.0
@@ -101,20 +105,21 @@ def collect_asks(symbol: str, fetch=fetch_public_book) -> tuple[list[tuple[float
 
 
 def funding_depth_snapshot(fetch=fetch_public_book) -> dict:
-    out: dict = {"bucket_pct": float(BUCKET_PCT), "fetched_ms": int(time.time() * 1000), "currencies": {}}
+    out: dict = {"bucket_pct": float(BUCKET_PCT), "max_bucket_pct": float(MAX_BUCKET_PCT), "fetched_ms": int(time.time() * 1000), "currencies": {}}
     for ccy, symbol in DEPTH_SYMBOLS.items():
         try:
             levels, used = collect_asks(symbol, fetch)
             if not levels:
                 raise RuntimeError("卖盘为空")
+            shown = [(r, a) for r, a in levels if bucket_start_pct(r) <= MAX_BUCKET_PCT]
             out["currencies"][ccy] = {
                 "ok": True,
                 "symbol": symbol,
                 "precision": "+".join(used),
-                "ask_levels": len(levels),
-                "total": round(sum(a for _, a in levels), 2),
-                "max_rate_pct": round(max(r for r, _ in levels) * 100, 6),
-                "buckets": bucket_asks(levels),
+                "ask_levels": len(shown),
+                "total": round(sum(a for _, a in shown), 2),
+                "max_rate_pct": round(max(r for r, _ in shown) * 100, 6) if shown else None,
+                "buckets": bucket_asks(shown),
             }
         except Exception as exc:  # noqa: BLE001 — 盘口失败不影响看板其余部分
             print(f"{symbol}: 取挂单深度失败 — {exc}")

@@ -316,12 +316,12 @@ def main() -> int:
         "currencies": currencies,
         "runs": runs,
     }
-    # 公开资金盘挂单深度(USDT / USD,按 0.002%/日 分档):失败只标记不可用,不影响其余看板
+    # 公开资金盘挂单深度(USDT / USD,按 0.01%/日 分档):失败只标记不可用,不影响其余看板
     try:
         payload["funding_depth"] = funding_depth_snapshot()
     except Exception as exc:  # noqa: BLE001
         print(f"取挂单深度失败 — {exc}")
-        payload["funding_depth"] = {"bucket_pct": 0.002, "currencies": {}}
+        payload["funding_depth"] = {"bucket_pct": 0.01, "max_bucket_pct": 0.06, "currencies": {}}
 
     DASHBOARD.mkdir(exist_ok=True)
     sync_pages_assets()
