@@ -652,7 +652,7 @@ def test_rescan_reanchors_up_when_wall_moves_up_after_15_minutes():
     subs = _submitted(c)
     assert len(subs) == 3
     assert_scattered([r for _, r, _ in subs], 0.0290)
-    assert all(p == 120 for _, _, p in subs)  # 分散利率都 >= 0.029 → 120 天
+    assert all(p == (120 if r + 1e-9 >= 0.030 else 2) for _, r, p in subs)  # 按每笔自身利率定天期
 
 
 def test_rescan_reanchors_down_when_wall_moves_down_after_15_minutes():
@@ -746,8 +746,8 @@ def test_new_period_tiers():
     assert period_for_rate(0.0259) == 2
     assert period_for_rate(0.0260) == 2
     assert period_for_rate(0.028999) == 2
-    assert period_for_rate(0.0290) == 120
-    assert period_for_rate(0.0299) == 120
+    assert period_for_rate(0.0290) == 2
+    assert period_for_rate(0.0299) == 2
     assert period_for_rate(0.0300) == 120
     assert period_for_rate(0.0300001) == 120
     assert period_for_rate(0.0359) == 120
@@ -1075,7 +1075,7 @@ def test_dead_wall_followup_steps_every_30_minutes_without_bounce_or_depth_clamp
     c.submitted.clear(); c.cancelled.clear(); _reset_offer_state()
     c.offers = [_offer(nid, 0.0305, 31, time.time() * 1000)]
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
-    assert _live_rates(c) == [pytest.approx(0.0297)] and _live_periods(c) == [120]  # 0.0297 >= 0.029 → 120 天
+    assert _live_rates(c) == [pytest.approx(0.0297)] and _live_periods(c) == [2]  # 0.0297 < 0.030 → 2 天
 
 
 def test_dead_wall_step_down_respects_absolute_floor():

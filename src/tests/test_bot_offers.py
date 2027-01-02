@@ -117,9 +117,10 @@ def test_dust_merge_keeps_decayed_rate_not_frr():
     assert abs(rate_pct - 0.0319) < 1e-12
     assert period_for_rate(rate_pct) == 120  # 0.0319 > 0.030 → 120 天
     assert pick_period(rate_pct, 30, 0.05, STEP) == 30  # STEP 的 max_period_days=30 封顶
-    assert period_for_rate(0.029) == 120  # 刚好 0.029 → 120 天
+    assert period_for_rate(0.030) == 120  # 刚好 0.030 → 120 天
+    assert period_for_rate(0.029) == 2
     assert period_for_rate(0.028999) == 2
-    assert pick_period(0.029, 30, 0.05, STEP) == 30  # STEP 的 max_period_days=30 封顶
+    assert pick_period(0.030, 30, 0.05, STEP) == 30  # STEP 的 max_period_days=30 封顶
 
 
 def test_min_dust_consolidate_size_from_config():
