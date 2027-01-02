@@ -146,7 +146,7 @@ def test_migration_never_touches_loans_or_credits():
 
 def test_below_trigger_places_single_rate_at_floor():
     # 模式 A 墙前 0.026:R < 0.0265,单档
-    book = [_row(0.0140, 1_000_000), _row(0.0260, 60_000), _row(0.0270, 300_000)]
+    book = [_row(0.0140, 1_000_000), _row(0.0260, 60_000), _row(0.0270, 500_000)]
     c = FakeClient(book=book, available=1000.0)
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
     rates = [r for _, r, _ in _submitted(c)]
@@ -159,6 +159,6 @@ def test_each_rung_uses_its_own_period():
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
     subs = _submitted(c)
     assert len(subs) == 3
-    assert_scattered([r for _, r, _ in subs], 0.035)
+    assert_scattered([r for _, r, _ in subs], 0.034)
     assert [p for _, _, p in subs] == [120, 120, 120]
     assert all(a <= 1500 for a, _, _ in subs)

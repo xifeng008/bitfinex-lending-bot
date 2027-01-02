@@ -748,23 +748,26 @@ def should_recall_unused_loan(used: bool, loan_rate_pct: float, depth_rate: floa
 
 
 # ----------------------------------------------------------------------------
-# 2026-12-26 策略:95% 主仓 + 5% 狙击仓;模式 A 大墙插队(升级版:0.001% 分桶,两阶段 + 真空区)
+# 2026-12-26 策略:95% 主仓 + 5% 狙击仓;模式 A 单阶段大墙插队(0.001% 分桶)
 # ----------------------------------------------------------------------------
 DEFAULT_WALL_UNDERCUT_PCT = 0.001
 DEFAULT_SNIPER_PCT = 0.0  # 狙击仓已取消:默认 100% 主仓
 DEFAULT_WALL_BUCKET_STEP_PCT = 0.001
-DEFAULT_WALL_BASE_AMOUNT = 500_000.0  # 2027-01-02:USD、UST 单桶基础墙均为 50 万
-DEFAULT_WALL_CONFIRM_AMOUNT = 600_000.0
-DEFAULT_WALL_CUM_BASE_AMOUNT = 600_000.0  # 2027-01-02:第一阶段从最低利率累计卖盘达此金额,也作为基础墙
-DEFAULT_WALL_DIRECT_FRONT_MIN_AMOUNT = 1_000_000.0  # 第一阶段基础墙 >= 此金额且 >= 保底时,直接以基础墙为目标墙
-DEFAULT_WALL_VACUUM_MAX_AMOUNT = 20_000.0  # 仅作记录:真空桶 < 20,000,仍计入累计但不能作为落点
-DEFAULT_WALL_VACUUM_CONSECUTIVE = 3
-DEFAULT_WALL_VACUUM_TARGET_AMOUNT = 100_000.0  # 旧真空区规则已取消,不再使用
-DEFAULT_WALL_TARGET_MIN_AMOUNT = 50_000.0  # 第二阶段目标墙所在桶本身金额须 >= 此值
-DEFAULT_WALL_BELOW_FLOOR_FILL_AMOUNT = 1_500_000.0  # 2027-01-01 由 300 万改为 150 万;2026-12-31:低于保底的基础墙金额 > 此值时,以它为目标墙挂墙前
-BELOW_FLOOR_FILL_PATH = "below_floor_fill"  # mode_a_scan path:低于保底的 > 150 万基础墙直接作为目标墙
-DEFAULT_WALL_STAGE1_MAX_RATE_PCT = 0.031  # 模式 A 第一阶段基础墙上限 0.031%(含):高于此值即放弃模式 A,走模式 B
-DEFAULT_WALL_STAGE2_MAX_RATE_PCT = 0.045  # 模式 A 第二阶段最高扫描利率 0.045%(含)
+DEFAULT_WALL_BASE_AMOUNT = 500_000.0  # 2027-01-02:USD、UST 单桶目标墙均为 50 万
+DEFAULT_WALL_CUM_BASE_AMOUNT = 600_000.0  # 模式 A 从正常保底起累计卖盘达此金额,也作为目标墙
+DEFAULT_WALL_BELOW_FLOOR_FILL_AMOUNT = 1_500_000.0  # 低于保底的单桶金额 > 此值时,以它为目标墙挂墙前
+BELOW_FLOOR_FILL_PATH = "below_floor_fill"  # mode_a_scan path:低于保底的 > 150 万大墙直接作为目标墙
+DEFAULT_WALL_MAX_RATE_PCT = 0.031  # 模式 A 最高扫描利率 0.031%(含):未找到目标墙即走模式 B
+LEGACY_WALL_CONFIG_KEYS = frozenset({
+    "wall_direct_front_min_amount",
+    "wall_confirm_amount",
+    "wall_target_min_amount",
+    "wall_stage2_max_rate_pct",
+    "wall_vacuum_max_amount",
+    "wall_vacuum_consecutive_buckets",
+    "wall_vacuum_target_amount",
+    "mode_b_depth_undercut_pct",
+})
 WALL_RATE_TOL_PCT = 1e-6  # 判断挂单是否正好在墙前时的浮点容忍(日利率%)
 
 
@@ -817,115 +820,81 @@ def ask_bucket_amounts(book: list, step_pct: float = DEFAULT_WALL_BUCKET_STEP_PC
     return out
 
 
-def mode_a_scan(book: list, cfg: dict) -> dict:
-    """模式 A 两阶段扫描。返回诊断字典:
+def normalize_currency_config(cfg: dict) -> dict:
+    """兼容旧配置:忽略已废弃字段,并把旧上限别名 wall_stage1_max_rate_pct 转为 wall_max_rate_pct。"""
+    out = {k: v for k, v in cfg.items() if k not in LEGACY_WALL_CONFIG_KEYS}
+    legacy_cap = out.pop("wall_stage1_max_rate_pct", None)
+    if out.get("wall_max_rate_pct") in (None, "") and legacy_cap not in (None, ""):
+        out["wall_max_rate_pct"] = legacy_cap
+    return out
 
-    base_bucket / base_amount:第一阶段找到的最近基础墙(没有则 None)
-    base_cum_amount:从最低利率累计到基础墙(含)的卖盘金额
-    base_trigger:"single"(单桶达标) / "cum"(累计卖盘达标)
-    start_bucket:第二阶段起点 = max(base_bucket + 1, 保底所在桶)
-    target_bucket / target_rate:目标墙(没有则 None)
-    path:"direct"(第一阶段巨型墙直接插队) / "normal"(厚盘累计达标) / "vacuum"(真空区后第一档 >= 真空目标) / None
-    vacuum_at:触发真空区的桶(第三根连续薄桶)
-    reason:文字说明
+
+def wall_max_rate_pct(cfg: dict) -> float:
+    default = _cfg_float(cfg, "wall_stage1_max_rate_pct", DEFAULT_WALL_MAX_RATE_PCT)
+    return _cfg_float(cfg, "wall_max_rate_pct", default)
+
+
+def mode_a_scan(book: list, cfg: dict) -> dict:
+    """模式 A 单阶段扫描。返回诊断字典。
+
+    低于正常保底:只找单桶严格 > wall_below_floor_fill_amount (150 万) 的大墙;
+    这些卖盘不计入保底以上的累计。
+    正常保底至 wall_max_rate_pct(含):第一个满足单桶 >= wall_base_amount
+    或从正常保底累计 >= wall_cum_base_amount 的桶就是目标墙。
     """
     step = wall_bucket_step_pct(cfg)
     base_need = _cfg_float(cfg, "wall_base_amount", DEFAULT_WALL_BASE_AMOUNT)
     cum_need = _cfg_float(cfg, "wall_cum_base_amount", DEFAULT_WALL_CUM_BASE_AMOUNT)
-    confirm_need = _cfg_float(cfg, "wall_confirm_amount", DEFAULT_WALL_CONFIRM_AMOUNT)
-    vac_max = _cfg_float(cfg, "wall_vacuum_max_amount", DEFAULT_WALL_VACUUM_MAX_AMOUNT)
-    vac_n = max(1, int(_cfg_float(cfg, "wall_vacuum_consecutive_buckets", DEFAULT_WALL_VACUUM_CONSECUTIVE)))
-    vac_target = _cfg_float(cfg, "wall_vacuum_target_amount", DEFAULT_WALL_VACUUM_TARGET_AMOUNT)
-    res = {"base_bucket": None, "base_amount": None, "base_rate": None, "start_bucket": None,
-           "target_bucket": None, "target_rate": None, "path": None, "vacuum_at": None,
+    res = {"base_bucket": None, "base_amount": None, "base_rate": None,
+           "target_bucket": None, "target_rate": None, "path": None,
            "cum_at_target": None, "reason": "", "base_cum_amount": None, "base_trigger": None}
     buckets = ask_bucket_amounts(book, step) if isinstance(book, list) else {}
     if not buckets or base_need <= 0:
         res["reason"] = "无卖盘或模式 A 关闭"
         return res
-    # 第一阶段:最近(利率最低)的桶,单桶合计 >= wall_base_amount,或从最低利率累计卖盘 >= wall_cum_base_amount。
-    # 低于保底也只是跳过,不放弃模式 A。
-    direct_need = _cfg_float(cfg, "wall_direct_front_min_amount", DEFAULT_WALL_DIRECT_FRONT_MIN_AMOUNT)
-    base = None
-    base_cum = 0.0
-    for k in sorted(buckets):
-        base_cum += buckets[k]
-        if buckets[k] >= base_need - 1e-9 or (cum_need > 0 and base_cum >= cum_need - 1e-9):
-            base = k
-            break
-    if base is None:
-        res["reason"] = f"没有任何 0.001% 桶合计 >= {base_need:,.0f}"
-        if cum_need > 0:
-            res["reason"] += f",且累计卖盘 {base_cum:,.0f} < {cum_need:,.0f}"
-            res["base_cum_amount"] = base_cum
-        return res
-    single_direct = direct_need > 0 and buckets[base] >= direct_need - 1e-9
-    cum_trigger = cum_need > 0 and base_cum >= cum_need - 1e-9 and not single_direct
-    res["base_bucket"], res["base_amount"], res["base_rate"] = base, buckets[base], wall_bucket_rate(base, step)
-    res["base_cum_amount"] = base_cum
-    res["base_trigger"] = "cum" if cum_trigger else "single"
-    floor_bucket = wall_bucket_key(absolute_floor_pct(cfg), step)
-    cap_bucket = wall_bucket_key(_cfg_float(cfg, "wall_stage2_max_rate_pct", DEFAULT_WALL_STAGE2_MAX_RATE_PCT), step)
-    res["cap_bucket"] = cap_bucket
-    stage1_cap_rate = _cfg_float(cfg, "wall_stage1_max_rate_pct", DEFAULT_WALL_STAGE1_MAX_RATE_PCT)
-    stage1_cap_bucket = wall_bucket_key(stage1_cap_rate, step)
-    res["stage1_cap_bucket"] = stage1_cap_bucket
-    # 第一阶段使用独立上限(默认 0.031%):最近的基础墙 > 该上限时(无论是否 >= 1M 巨型墙或累计达标),放弃模式 A,走模式 B。
-    # 第二阶段仍独立扫描到 wall_stage2_max_rate_pct(默认 0.045%,含)。
-    if base > stage1_cap_bucket:
-        res["reason"] = f"第一阶段基础墙 {wall_bucket_rate(base, step):.3f}% 高于 {stage1_cap_rate:.3f}% 上限,放弃模式 A"
-        return res
-    # 2026-12-31 用户规则:第一阶段基础墙(单个 0.001% 桶)低于保底 0.026%、但金额严格大于
-    # wall_below_floor_fill_amount(150 万)时,不再跳过,直接以该基础墙为目标墙,挂到墙前
-    # (墙利率 - 0.001%,P3 再多减 0.001%),墙前价可以低于 0.022% / 0.026%。
-    # 金额 <= 150 万时仍按原规则跳过,从 0.026% 进入第二阶段。USD、UST 相同。
-    fill_need = _cfg_float(cfg, "wall_below_floor_fill_amount", DEFAULT_WALL_BELOW_FLOOR_FILL_AMOUNT)
-    if fill_need > 0 and base < floor_bucket and buckets[base] > fill_need + 1e-6:
-        res.update(target_bucket=base, target_rate=wall_bucket_rate(base, step), path=BELOW_FLOOR_FILL_PATH,
-                   cum_at_target=buckets[base],
-                   reason=f"基础墙金额 {buckets[base]:,.0f} > {fill_need:,.0f} 且低于保底,优先挂到墙前成交")
-        return res
-    # 巨型墙直接插队:基础墙 >= 保底且金额 >= wall_direct_front_min_amount 时,基础墙本身就是目标墙,不进入第二阶段。
-    # 基础墙低于保底时仍跳过,从保底桶进入第二阶段。
-    if base >= floor_bucket and single_direct:
-        res.update(target_bucket=base, target_rate=wall_bucket_rate(base, step), path="direct",
-                   cum_at_target=buckets[base], reason="巨型墙直接插队")
-        return res
-    if base >= floor_bucket and cum_trigger:
-        res.update(target_bucket=base, target_rate=wall_bucket_rate(base, step), path="direct",
-                   cum_at_target=base_cum, reason=f"累计卖盘达 {cum_need:,.0f} 直接插队")
-        return res
-    start = max(base + 1, floor_bucket)
-    res["start_bucket"] = start
-    max_bucket = max(buckets)
-    if max_bucket < start:
-        res["reason"] = "第二阶段起点已超过订单簿最高桶"
-        return res
-    target_min = _cfg_float(cfg, "wall_target_min_amount", DEFAULT_WALL_TARGET_MIN_AMOUNT)
-    res["cap_bucket"] = cap_bucket
-    if start > cap_bucket:
-        res["reason"] = "第二阶段起点已超过 0.045% 上限"
-        return res
-    cum = 0.0
-    # 逐桶累加所有桶(含 < 20,000 的真空桶与空桶);目标墙为第一个满足 累计 >= wall_confirm_amount 或 该桶本身 >= wall_target_min_amount 的桶。
-    for b in range(start, min(max_bucket, cap_bucket) + 1):
-        amt = buckets.get(b, 0.0)
-        cum += amt
-        # 落点条件为「或」:累计 >= wall_confirm_amount,或该桶本身 >= wall_target_min_amount,任一满足即停。
-        cum_ok = cum >= confirm_need - 1e-9
-        bucket_ok = amt >= target_min - 1e-9
-        if cum_ok or bucket_ok:
-            why = ("累计达标且单桶达标" if cum_ok and bucket_ok
-                   else "累计达标" if cum_ok else "单桶金额达标")
-            res.update(target_bucket=b, target_rate=wall_bucket_rate(b, step), path="normal",
-                       cum_at_target=cum, reason=f"第二阶段{why}")
-            return res
-    if max_bucket >= cap_bucket:
-        res["reason"] = f"第二阶段扫到 0.045% 上限仍未找到目标墙(累计 {cum:,.0f})"
-    else:
-        res["reason"] = f"第二阶段扫到订单簿末尾仍未找到目标墙(累计 {cum:,.0f})"
-    return res
 
+    floor_rate = absolute_floor_pct(cfg)
+    floor_bucket = wall_bucket_key(floor_rate, step)
+    cap_rate = wall_max_rate_pct(cfg)
+    cap_bucket = wall_bucket_key(cap_rate, step)
+    res["cap_bucket"] = cap_bucket
+
+    def found(k: int, cum: float, path: str, trigger: str, reason: str) -> dict:
+        rate = wall_bucket_rate(k, step)
+        res.update(base_bucket=k, base_amount=buckets[k], base_rate=rate,
+                   target_bucket=k, target_rate=rate, path=path, cum_at_target=cum,
+                   base_cum_amount=cum, base_trigger=trigger, reason=reason)
+        return res
+
+    fill_need = _cfg_float(cfg, "wall_below_floor_fill_amount", DEFAULT_WALL_BELOW_FLOOR_FILL_AMOUNT)
+    cum_from_floor = 0.0
+    for k in sorted(buckets):
+        if k > cap_bucket:
+            break
+        amt = buckets[k]
+        if k < floor_bucket:
+            # 2026-12-31 用户规则:低于保底、单桶严格大于 150 万的大墙,直接挂墙前,
+            # 可低于 0.022%,单档不分散,不成交也不再降价。其余低于保底的卖盘完全跳过。
+            if fill_need > 0 and amt > fill_need + 1e-6:
+                return found(k, amt, BELOW_FLOOR_FILL_PATH, "single",
+                             f"大墙金额 {amt:,.0f} > {fill_need:,.0f} 且低于保底,优先挂到墙前成交")
+            continue
+        cum_from_floor += amt
+        single_ok = amt >= base_need - 1e-9
+        cum_ok = cum_need > 0 and cum_from_floor >= cum_need - 1e-9
+        if single_ok or cum_ok:
+            if single_ok:
+                reason = f"单桶卖盘 {amt:,.0f} >= {base_need:,.0f} 直接插队"
+                if cum_ok:
+                    reason += f"(从保底累计卖盘达 {cum_need:,.0f},累计 {cum_from_floor:,.0f})"
+            else:
+                reason = f"从保底累计卖盘达 {cum_need:,.0f} 直接插队(累计 {cum_from_floor:,.0f})"
+            return found(k, cum_from_floor, "direct", "single" if single_ok else "cum", reason)
+
+    res["base_cum_amount"] = cum_from_floor
+    res["reason"] = (f"{floor_rate:.3f}%–{cap_rate:.3f}% 内无单桶 >= {base_need:,.0f},"
+                     f"从保底累计卖盘 {cum_from_floor:,.0f},截至 {cap_rate:.3f}% 上限未找到目标墙")
+    return res
 
 
 def mode_a_target(book: list, cfg: dict) -> tuple[float, dict] | None:
@@ -1011,7 +980,7 @@ def split_sniper_main(available: float, total_capital: float, non_wall_open_amou
 
 DEFAULT_MODE_B_LOW_DEPTH_THRESHOLD_PCT = 0.033
 DEFAULT_MODE_B_LOW_DEPTH_START_PCT = 0.033
-DEFAULT_MODE_B_DEPTH_UNDERCUT_PCT = 0.001
+DEFAULT_FALLBACK_START_UNDERCUT_PCT = 0.001  # 模式 B 起挂价在基准起挂价上减 0.001%/日
 DEFAULT_MODE_B_MIN_DAILY_RATE_PCT = 0.026  # 2026-12-30 起与全局保底一致 0.026%/日
 DEFAULT_MODE_B_MAX_START_RATE_PCT = 0.05  # 模式 B 起挂价上限
 
@@ -1028,36 +997,28 @@ def _depth_or_none(depth_rate):
         return None
 
 
-def mode_b_depth_floor(depth_rate, cfg: dict) -> float:
-    """模式 B 降价时的深度下限:深度价 > 0.033% 时为 深度价 - 0.001%;深度价 <= 0.033% 时为深度价;取不到时为模式 B 下限。"""
-    floor = mode_b_floor_pct(cfg)
-    d = _depth_or_none(depth_rate)
-    if d is None or d <= 0:
-        return floor
-    threshold = _cfg_float(cfg, "mode_b_low_depth_threshold_pct", DEFAULT_MODE_B_LOW_DEPTH_THRESHOLD_PCT)
-    if d > threshold + 1e-12:
-        d = d - max(0.0, _cfg_float(cfg, "mode_b_depth_undercut_pct", DEFAULT_MODE_B_DEPTH_UNDERCUT_PCT))
-    return max(d, floor)
-
-
 def mode_b_start_rate(depth_rate: float | None, cfg: dict) -> float:
     """模式 B 新资金起挂价,不再被 FRR 拉高。
 
-    深度价 > mode_b_low_depth_threshold_pct(0.030%) 时按深度价;
-    深度价 <= 0.030% 或取不到时按 mode_b_low_depth_start_pct(0.032%)。绝不低于绝对保底。
+    深度价 > mode_b_low_depth_threshold_pct 时基准 = min(深度价, mode_b_max_start_rate_pct);
+    深度价 <= 阈值或取不到时基准 = mode_b_low_depth_start_pct。
+    起挂价 = max(模式 B 保底, 基准 - fallback_start_undercut_pct)。仅用于起挂,后续降价不重复扣减。
     """
     floor = mode_b_floor_pct(cfg)
     threshold = _cfg_float(cfg, "mode_b_low_depth_threshold_pct", DEFAULT_MODE_B_LOW_DEPTH_THRESHOLD_PCT)
     low_start = _cfg_float(cfg, "mode_b_low_depth_start_pct", DEFAULT_MODE_B_LOW_DEPTH_START_PCT)
+    undercut = max(0.0, _cfg_float(cfg, "fallback_start_undercut_pct", DEFAULT_FALLBACK_START_UNDERCUT_PCT))
     d = _depth_or_none(depth_rate)
     if d is not None and d > 0 and d > threshold + 1e-12:
-        undercut = max(0.0, _cfg_float(cfg, "mode_b_depth_undercut_pct", DEFAULT_MODE_B_DEPTH_UNDERCUT_PCT))
-        rate = d - undercut
+        base_start = d
         cap = _cfg_float(cfg, "mode_b_max_start_rate_pct", DEFAULT_MODE_B_MAX_START_RATE_PCT)
         if cap > 0:
-            rate = min(rate, cap)
-        return max(rate, floor)
-    return max(low_start, floor)
+            base_start = min(base_start, cap)
+    else:
+        base_start = low_start
+    rate = float(Decimal(str(base_start)) - Decimal(str(undercut))) if (
+        math.isfinite(base_start) and math.isfinite(undercut)) else base_start - undercut
+    return max(rate, floor)
 
 
 def ask_cumulative_amount(book: list) -> float:

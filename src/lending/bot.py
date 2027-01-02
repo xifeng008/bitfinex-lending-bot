@@ -12,11 +12,10 @@
 
 挂单天期硬性上限 MAX_PERIOD_DAYS(120 天),config 设更大也会被压回来。
 
-2026-12-26 策略:95% 主仓 + 5% 狙击仓。主仓按 0.001% 分桶做两阶段大墙扫描:先找最近的基础墙(2027-01-02 起 USD、UST 单桶均为 50 万,或累计 60 万),再向上累计
-(UST 50 万 / USD 100 万)或经真空区找目标墙;找到时走模式 A,挂 目标墙利率 - 0.0001%,目标墙前价不变就不降价,
-否则回到模式 B;狙击仓始终走模式 B。
-模式 B:新资金起挂 max(min(FRR, 0.045%), 累计卖盘深度价, 0.020%);既有挂单每 40 分钟
-在仍高于深度价时降 0.0008%/日,降到深度价停住排队,绝不低于 0.020%/日。
+2027-01-02 策略:100% 主仓。模式 A 按 0.001% 分桶单阶段扫描:低于 0.026% 只看单桶 > 150 万的大墙;
+0.026%–0.031% 内第一个满足单桶 >= 50 万或从 0.026% 累计 >= 60 万的桶为目标墙,挂目标墙前。
+模式 B(未找到目标墙):深度价 > 0.035% 时取 min(深度价, 0.050%),否则取 0.035%,再减 0.001% 起挂;
+既有挂单每 30 分钟无条件降 0.0008%/日,正常保底 0.026%/日。
 设 DRY_RUN=1 只会印出将执行的动作,不会真的下单/取消。
 """
 
@@ -86,6 +85,7 @@ from lending.pricing import (
     ask_cumulative_amount,
     is_wall_front_offer,
     mode_a_scan,
+    normalize_currency_config,
     BELOW_FLOOR_FILL_PATH,
     sniper_pct,
     split_sniper_main,
@@ -641,7 +641,7 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
         return
 
     # 起挂价 = max(min(FRR, frr_cap_pct 0.045%), 累计卖盘深度价, 绝对保底 0.026%)。
-    cfg = dict(cfg)
+    cfg = normalize_currency_config(cfg)
     frr_pct = funding_frr_daily_pct(client, symbol)
     book_raw = fetch_funding_book(client, symbol)
     book_p3: list | None = None
@@ -663,8 +663,7 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
             log(f"{currency}: 深度参考价:P2 截断且累计不足 {depth_target:,.0f},P3 取不到,沿用 P2")
     depth_rate = (ask_depth_rate_from_book(depth_book, depth_target)
                   if depth_book is not None and depth_target > 0 else None)
-    # 模式 A(升级版):0.001% 分桶 → 第一阶段找最近基础墙(基础墙上限 0.031%,含;高于则走模式 B)
-    # → 第二阶段向上累计/真空区找目标墙(最高扫描到 0.045%,含)。
+    # 模式 A:0.001% 分桶单阶段扫描,最高到 wall_max_rate_pct(默认 0.031%,含);无目标墙走模式 B。
     scan = mode_a_scan(book_raw, cfg) if book_raw is not None else None
     wall = (scan["target_rate"], scan) if scan is not None and scan["target_rate"] is not None else None
     # 模式 A 的 P3 自动补扫:P2 卖盘满 250 档被截断、且 P2 上没找到目标墙时,改用更粗的 P3 再扫一次。
@@ -709,37 +708,12 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
     if book_raw is None or scan is None:
         log(f"{currency}: 大墙检测:订单簿不可用,本轮全部按模式 B")
     else:
-        step = wall_bucket_step_pct(cfg)
-        if scan["base_bucket"] is None:
-            stage1 = f"第一阶段:无基础墙({scan['reason']})"
-        else:
-            stage1 = (f"第一阶段:基础墙桶 {scan['base_rate']:.3f}%/日"
-                      f"(金额 {scan['base_amount']:,.0f})")
-            if scan.get("base_trigger") == "cum":
-                stage1 += (f",累计卖盘触发(从最低利率累计至该桶 "
-                           f"{scan['base_cum_amount']:,.0f} >= wall_cum_base_amount)")
-            if scan["start_bucket"] is not None:
-                stage1 += f",第二阶段从 {scan['start_bucket'] * step:.3f}% 起向上扫"
         if wall is not None:
-            if scan["path"] == "direct" and scan.get("base_trigger") == "cum":
-                stage2 = (f"{scan['reason']}:累计卖盘 {scan['base_cum_amount']:,.0f},"
-                          f"直接以基础墙桶 {scan['target_rate']:.3f}%/日 为目标墙,不进入第二阶段")
-            elif scan["path"] == "direct":
-                stage2 = (f"巨型墙直接插队:基础墙金额 {scan['base_amount']:,.0f} "
-                          f">= wall_direct_front_min_amount,直接以基础墙桶 {scan['target_rate']:.3f}%/日 为目标墙,不进入第二阶段")
-            elif scan["path"] == BELOW_FLOOR_FILL_PATH:
-                stage2 = (f"基础墙金额 {scan['base_amount']:,.0f} > 150 万且低于保底,"
-                          f"按用户规则直接以基础墙桶 {scan['target_rate']:.3f}%/日 为目标墙,优先成交")
-            elif scan["path"] == "vacuum":
-                stage2 = (f"第二阶段:真空区(截至桶 {scan['vacuum_at'] * step:.3f}% "
-                          f"连续薄桶)→ 跳到桶 {scan['target_rate']:.3f}%/日")
-            else:
-                stage2 = (f"第二阶段:厚盘累计 {scan['cum_at_target']:,.0f} 达标,"
-                          f"目标墙桶 {scan['target_rate']:.3f}%/日")
-            log(f"{currency}: 大墙检测:{stage1};{stage2} → 模式 A 生效,"
+            log(f"{currency}: 大墙检测:目标墙桶 {scan['target_rate']:.3f}%/日"
+                f"(单桶金额 {scan['base_amount']:,.0f});{scan['reason']} → 模式 A 生效,"
                 f"主仓挂墙前 {wall_rate_a:.6f}%/日,不降价")
         else:
-            log(f"{currency}: 大墙检测:{stage1};{scan['reason']} → 全部按模式 B")
+            log(f"{currency}: 大墙检测:无目标墙({scan['reason']}) → 全部按模式 B")
 
     # 死墙记忆:模式 A 没有目标墙,或目标墙前价已变成别的价位时清除。
     if book_raw is not None and (wall is None or wall_rate_a is None):
@@ -1251,7 +1225,14 @@ def run_once(client: Bitfinex, config: dict, dry_run: bool, verbose: bool) -> bo
 
 def load_config() -> dict:
     path = Path(os.environ.get("CONFIG_PATH") or SCRIPT_DIR / "config.json")
-    return json.loads(path.read_text(encoding="utf-8"))
+    config = json.loads(path.read_text(encoding="utf-8"))
+    currencies = config.get("currencies")
+    if isinstance(currencies, dict):
+        config["currencies"] = {
+            name: normalize_currency_config(cfg) if isinstance(cfg, dict) else cfg
+            for name, cfg in currencies.items()
+        }
+    return config
 
 
 def main() -> int:
