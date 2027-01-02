@@ -890,22 +890,33 @@ function rememberDepthScroll() {
     if (sc) depthScrollPositions[col.dataset.ccy] = sc.scrollTop;
   });
 }
-function renderDepth() {
+function renderDepth(selected) {
   rememberDepthScroll();
   const fallback = document.getElementById("depthGrid");
   const compare = document.getElementById("frrCompare");
   if (!fallback || !compare) return;
   const depth = payload && payload.funding_depth && typeof payload.funding_depth === "object" ? payload.funding_depth : null;
   const ccys = depth && depth.currencies && typeof depth.currencies === "object" ? depth.currencies : {};
-  // 单币种筛选时，两种币的深度仍显示在同一张 FRR 卡片内
+  const sel = document.getElementById("ccy");
+  const choice = selected || (sel && sel.value) || ALL_KEY;
+  const single = DEPTH_CCYS.includes(choice);
+  // 单币种只显示该币种的深度；「全部」显示 USDT 和 USD
+  const visible = single ? [choice] : DEPTH_CCYS;
+  if (single) {
+    const card = document.getElementById("frrCard");
+    if (card) card.classList.remove("all-mode");
+    if (!compare.hidden) compare.innerHTML = "";
+    compare.hidden = true;
+  }
   const slots = compare.hidden ? [] : Array.from(compare.querySelectorAll(".frr-depth[data-depth-ccy]"));
   const remaining = [];
-  DEPTH_CCYS.forEach(c => {
+  visible.forEach(c => {
     const slot = slots.find(el => el.dataset.depthCcy === c);
     if (slot) slot.innerHTML = depthTableHtml(c, ccys[c]);
     else remaining.push(depthTableHtml(c, ccys[c]));
   });
   fallback.hidden = remaining.length === 0;
+  fallback.classList.toggle("single", single);
   fallback.innerHTML = remaining.join("");
   document.querySelectorAll("#frrCard .depth-col[data-ccy]").forEach(col => {
     const sc = col.querySelector(".depth-scroll");
@@ -1617,7 +1628,7 @@ function render(force) {
   if (d && !d.error) {
     renderOverview(d, unit);
   }
-  renderDepth();
+  renderDepth(ccyKey);
   renderStatus();
 }
 

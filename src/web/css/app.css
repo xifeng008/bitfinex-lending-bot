@@ -831,3 +831,5 @@ body[data-mtab="earnings"] .mod-pane:not([data-mod="earnings"]) {
   #frrCard .depth-table td { font-size: 10px; padding-left: 2px; letter-spacing: -0.2px; }
   #frrCard .depth-table td:first-child { padding-left: 0; }
 }
+
+#frrCard .depth-fallback.single { grid-template-columns: minmax(0, 1fr); }

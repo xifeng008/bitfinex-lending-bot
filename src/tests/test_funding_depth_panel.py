@@ -159,7 +159,7 @@ def test_overview_has_depth_panel_under_frr_card():
     for label in ("利率档", "挂单量", "累计"):
         assert label in js
     assert 'const DEPTH_CCYS = ["UST", "USD"]' in js
-    assert "renderDepth();" in js
+    assert "renderDepth(ccyKey);" in js
     assert ".depth-scroll" in css and "overflow-y: auto" in css
     assert "scrollbar-width: none" in css
     assert ".depth-scroll::-webkit-scrollbar { display: none;" in css
@@ -197,3 +197,54 @@ def test_published_assets_use_content_versions(monkeypatch, tmp_path):
         assert f'"{asset}?v={version}"' in html
     publish.sync_pages_assets()
     assert (out / "index.html").read_text(encoding="utf-8") == html
+
+
+def test_depth_follows_currency_filter_and_starting_rate_row_is_removed():
+    import json
+    import shutil
+    import subprocess
+
+    import pytest
+
+    html = (WEB / "index.html").read_text(encoding="utf-8")
+    js = (WEB / "js" / "app.js").read_text(encoding="utf-8")
+    for text in (html, js):
+        assert "挂单起始" not in text
+        assert "深度 / FRR（封顶 0.045%）取高" not in text
+    assert "renderDepth(ccyKey);" in js
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    fn = js[js.index("function renderDepth(selected) {"):js.index("function sortArrow(key) {")]
+    script = """
+    const DEPTH_CCYS = ["UST", "USD"];
+    const ALL_KEY = "ALL";
+    const payload = {funding_depth: {currencies: {}}};
+    const depthScrollPositions = {};
+    const rememberDepthScroll = () => {};
+    const depthTableHtml = c => c;
+    const classes = () => ({remove(){}, toggle(){}});
+    const els = {
+      depthGrid: {hidden: true, innerHTML: "", classList: classes()},
+      frrCompare: {hidden: true, innerHTML: "", querySelectorAll(){return this.hidden ? [] : this.slots || [];}},
+      frrCard: {classList: classes()},
+      ccy: {value: "ALL"}
+    };
+    const document = {getElementById: id => els[id], querySelectorAll: () => []};
+    """ + fn + """
+    const result = {};
+    for (const c of ["ALL", "UST", "USD", "ALL"]) {
+      if (c === "ALL") {
+        els.frrCompare.hidden = false;
+        els.frrCompare.slots = DEPTH_CCYS.map(k => ({dataset: {depthCcy: k}, innerHTML: ""}));
+      }
+      els.ccy.value = c;
+      renderDepth(c);
+      result[c] = (els.frrCompare.hidden ? [] : els.frrCompare.slots.map(s => s.innerHTML))
+        .concat(els.depthGrid.hidden ? [] : [els.depthGrid.innerHTML]);
+    }
+    console.log(JSON.stringify(result));
+    """
+    out = subprocess.check_output([node, "-e", script], text=True)
+    assert json.loads(out) == {"ALL": ["UST", "USD"], "UST": ["UST"], "USD": ["USD"]}
