@@ -89,7 +89,7 @@ from lending.pricing import (
     BELOW_FLOOR_FILL_PATH,
     sniper_pct,
     split_sniper_main,
-    wall_bucket_step_pct,
+    wall_p3_compensation_pct,
     wall_front_rate,
     wall_hold_max_minutes,
     wall_hold_timed_out,
@@ -694,7 +694,7 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
     wall_rate_a = (wall_front_rate(wall[0], cfg, from_p3=wall_from_p3, allow_below_floor=below_floor_fill)
                    if wall is not None else None)
     if wall is not None and wall_from_p3:
-        log(f"{currency}: 大墙检测:目标墙来自 P3,P3 向上取整补偿 -{wall_bucket_step_pct(cfg):.4f}%/日:"
+        log(f"{currency}: 大墙检测:目标墙来自 P3,P3 向上取整补偿 -{wall_p3_compensation_pct(cfg):.4f}%/日:"
             f"P3 目标墙桶 {wall[0]:.4f}% → 墙前 {wall_rate_a:.4f}%/日"
             f"(P2 路径本应为 {wall_front_rate(wall[0], cfg):.4f}%)")
     normal_floor = float(cfg.get("min_daily_rate_pct", 0.0))

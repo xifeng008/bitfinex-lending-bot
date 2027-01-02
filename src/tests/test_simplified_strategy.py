@@ -79,7 +79,7 @@ def test_large_below_floor_wall_still_front_runs(currency, wall):
     scan = mode_a_scan(book, cfg)
     assert scan["path"] == BELOW_FLOOR_FILL_PATH
     assert scan["target_rate"] == pytest.approx(wall)
-    assert wall_front_rate(wall, cfg, from_p3=True, allow_below_floor=True) == pytest.approx(wall - 0.002)
+    assert wall_front_rate(wall, cfg, from_p3=True, allow_below_floor=True) == pytest.approx(wall - 0.0015)
     c = place(currency, book)
     assert rates(c) and all(r == pytest.approx(wall - 0.001) for r in rates(c))
     assert all(int(o["period"]) == 2 for o in c.submitted)
@@ -102,7 +102,7 @@ def test_single_bucket_500k_front_runs_directly(currency, wall, amount, capsys):
     else:
         assert rates(c) and all(r == pytest.approx(0.026) for r in rates(c))
         assert all(int(o["period"]) == 2 for o in c.submitted)
-    assert wall_front_rate(wall, cfg, from_p3=True) == pytest.approx(max(wall - 0.002, 0.026))
+    assert wall_front_rate(wall, cfg, from_p3=True) == pytest.approx(max(wall - 0.0015, 0.026))
     assert mode_a_scan([_row(wall, 499_999)], cfg)["target_rate"] is None
 
 

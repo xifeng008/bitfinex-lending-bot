@@ -839,7 +839,7 @@ def test_p2_truncated_without_wall_falls_back_to_p3_and_finds_wall(capsys):
     assert "P2 卖盘满 250 档截断且未找到目标墙，自动补扫 P3" in out
     assert "P3 补扫找到目标墙桶 0.028%/日" in out
     assert "P3 向上取整补偿" in out
-    assert _rates(c) == [pytest.approx(0.0260)]  # P3 墙 0.028 → 0.028 - 0.001 - 0.001
+    assert_scattered(_rates(c), 0.0265)  # P3 墙 0.028 → 0.028 - 0.001 - 0.0005 = 0.0265,触发分散
 
 
 def test_p2_truncated_and_p3_without_wall_stays_mode_b(capsys):
@@ -951,7 +951,7 @@ def test_wall_front_p2_vs_p3_rounding_compensation():
     from lending.pricing import wall_front_rate
     for cfg in (USD, UST):
         assert wall_front_rate(0.0400, cfg) == pytest.approx(0.0390)
-        assert wall_front_rate(0.0400, cfg, from_p3=True) == pytest.approx(0.0380)
+        assert wall_front_rate(0.0400, cfg, from_p3=True) == pytest.approx(0.0385)
         # 保底 0.026
         assert wall_front_rate(0.0200, cfg, from_p3=True) == pytest.approx(0.0260)
         assert wall_front_rate(0.0210, cfg, from_p3=True) == pytest.approx(0.0260)
@@ -966,13 +966,13 @@ def test_bot_p2_wall_0031_places_at_0030():
     assert len(_rates(c)) == 3 and assert_scattered(_rates(c), 0.0300) is None
 
 
-def test_bot_p3_wall_0031_places_at_0029(capsys):
+def test_bot_p3_wall_0031_places_at_00295(capsys):
     c = FakeClient(book=_truncated_p2_no_wall(), frr=0.00036, available=1000)
     c.book_p3 = [_row(0.0310, 5_000_000)]  # 真实 0.0305% 墙在 P3 显示为 0.031%
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
     out = capsys.readouterr().out
-    assert "P3 向上取整补偿 -0.0010%/日" in out
-    assert len(_rates(c)) == 3 and assert_scattered(_rates(c), 0.0290) is None
+    assert "P3 向上取整补偿 -0.0005%/日" in out
+    assert len(_rates(c)) == 3 and assert_scattered(_rates(c), 0.0295) is None
 
 
 def test_bot_p3_wall_front_clamped_to_floor():
@@ -1211,7 +1211,7 @@ def test_1755_mode_a_undercut_0001_and_p3_compensation():
     from lending.pricing import wall_front_rate
     for cfg in (USD, UST):
         assert wall_front_rate(0.0400, cfg) == pytest.approx(0.0390)
-        assert wall_front_rate(0.0400, cfg, from_p3=True) == pytest.approx(0.0380)
+        assert wall_front_rate(0.0400, cfg, from_p3=True) == pytest.approx(0.0385)
         assert wall_front_rate(0.0205, cfg) == pytest.approx(0.0260)
         assert wall_front_rate(0.0215, cfg, from_p3=True) == pytest.approx(0.0260)
 

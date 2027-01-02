@@ -751,6 +751,7 @@ def should_recall_unused_loan(used: bool, loan_rate_pct: float, depth_rate: floa
 # 2026-12-26 策略:95% 主仓 + 5% 狙击仓;模式 A 单阶段大墙插队(0.001% 分桶)
 # ----------------------------------------------------------------------------
 DEFAULT_WALL_UNDERCUT_PCT = 0.001
+DEFAULT_WALL_P3_COMPENSATION_PCT = 0.0005  # P3 目标墙在基础减价之外再减 0.0005%/日,合计减 0.0015%/日
 DEFAULT_SNIPER_PCT = 0.0  # 狙击仓已取消:默认 100% 主仓
 DEFAULT_WALL_BUCKET_STEP_PCT = 0.001
 DEFAULT_WALL_BASE_AMOUNT = 500_000.0  # 2027-01-02:USD、UST 单桶目标墙均为 50 万
@@ -928,16 +929,21 @@ def wall_hold_timed_out(offer_age_minutes: float, cfg: dict) -> bool:
     return float(offer_age_minutes) + 1e-9 >= limit
 
 
+def wall_p3_compensation_pct(cfg: dict) -> float:
+    return max(0.0, _cfg_float(cfg, "wall_p3_compensation_pct", DEFAULT_WALL_P3_COMPENSATION_PCT))
+
+
 def wall_front_rate(wall_rate: float, cfg: dict, from_p3: bool = False,
                     allow_below_floor: bool = False) -> float:
     """模式 A 挂单价 = max(目标墙利率 - wall_undercut_pct, 绝对保底)。
 
-    目标墙来自 P3 补扫时,P3 会把卖盘利率向上取整到 2 位有效数字(0.010%~0.099% 区间即 0.001% 步长),
-    例如真实 0.0395% 的墙在 P3 显示为 0.040%。因此先多减一个 wall_bucket_step_pct(0.001%),
-    即 max(目标墙桶 - 0.001% - 0.0001%, 保底),确保挂在真实墙的整个区间之前。
+    P2 默认减 0.001%/日。目标墙来自 P3 补扫时,额外减 wall_p3_compensation_pct(默认 0.0005%/日)
+    补偿 P3 向上取整,默认合计减 0.0015%/日。正常墙和低于保底的大墙都适用。
     """
-    comp = wall_bucket_step_pct(cfg) if from_p3 else 0.0
-    front = float(wall_rate) - comp - wall_undercut_pct(cfg)
+    if from_p3:
+        front = round(float(wall_rate) - wall_p3_compensation_pct(cfg) - wall_undercut_pct(cfg), 10)
+    else:
+        front = float(wall_rate) - wall_undercut_pct(cfg)
     if allow_below_floor:
         # 低于保底的 > 150 万基础墙:墙前价不抬回 0.026% / 0.022%。
         return round(front, 8)

@@ -1,7 +1,7 @@
 """2026-12-31 用户规则:低于保底 0.026% 的第一阶段基础墙金额超过门槛时,直接以它为目标墙,挂到墙前优先成交。
 
 2027-01-01 门槛由 3,000,000 降为 1,500,000。
-USD、UST 相同;严格大于 1,500,000 才生效;墙前价 = 墙 - 0.001%(P3 为 - 0.002%),可低于 0.022%。
+USD、UST 相同;严格大于 1,500,000 才生效;墙前价 = 墙 - 0.001%(P3 为 - 0.0015%),可低于 0.022%。
 """
 from __future__ import annotations
 
@@ -105,7 +105,7 @@ def test_wall_at_or_above_floor_keeps_existing_behavior():
 
 
 def test_p3_compensation_kept_for_big_wall_below_floor():
-    assert wall_front_rate(0.020, USD, from_p3=True, allow_below_floor=True) == pytest.approx(0.018)
+    assert wall_front_rate(0.020, USD, from_p3=True, allow_below_floor=True) == pytest.approx(0.0185)
     assert wall_front_rate(0.020, USD, from_p3=True) == pytest.approx(0.026)
 
 
