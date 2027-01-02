@@ -33,10 +33,10 @@ def book(*levels):
 
 
 def small_cum_book(currency):
-    # UST 单桶基础墙为 40 万,因此 UST 用更小的桶来单独测试累计条件。
+    # USD、UST 单桶基础墙均为 50 万;两种币都用小于 50 万的桶来单独测试累计条件。
     if currency == "USD":
-        return book((0.032, 10_000), (0.033, 60_000), (0.034, 64_000),
-                    (0.035, 674_000), (0.037, 6_100_000))
+        return book((0.032, 110_000), (0.033, 160_000), (0.034, 164_000),
+                    (0.035, 374_000), (0.037, 6_100_000))
     return book((0.032, 100_000), (0.033, 350_000), (0.034, 200_000),
                 (0.035, 158_000), (0.037, 6_100_000))
 
@@ -126,7 +126,7 @@ def test_cumulative_direct_front_run_with_default(currency, missing):
     scan = mode_a_scan(b, cfg)
     assert scan["base_bucket"] == 35
     assert scan["base_rate"] == pytest.approx(0.035)
-    assert scan["base_amount"] == pytest.approx(674_000 if currency == "USD" else 158_000)
+    assert scan["base_amount"] == pytest.approx(374_000 if currency == "USD" else 158_000)
     assert scan["base_cum_amount"] == pytest.approx(808_000)
     assert scan["base_trigger"] == "cum"
     assert scan["path"] == "direct"
@@ -141,7 +141,7 @@ def test_below_threshold_continues_and_exact_threshold_triggers(currency):
     cfg = cfg_of(currency)
     # 补足到 799,999,每桶都小于该币种单桶门槛
     if currency == "USD":
-        levels = [(0.032, 700_000), (0.035, 99_999)]
+        levels = [(0.032, 400_000), (0.034, 300_000), (0.035, 99_999)]
     else:
         levels = [(0.032, 350_000), (0.034, 350_000), (0.035, 99_999)]
     scan = mode_a_scan(book(*levels, (0.037, 6_100_000)), cfg)
@@ -206,26 +206,26 @@ def test_cumulative_above_cap_falls_back_to_mode_b(currency):
 
 
 def test_ust_single_bucket_with_cumulative_below_800k_goes_to_stage2():
-    scan = mode_a_scan(book((0.029, 100_000), (0.030, 450_000), (0.032, 100_000)), cfg_of("UST"))
+    scan = mode_a_scan(book((0.029, 100_000), (0.030, 550_000), (0.032, 100_000)), cfg_of("UST"))
     assert scan["base_bucket"] == 30 and scan["base_trigger"] == "single"
-    assert scan["base_amount"] == 450_000 and scan["base_cum_amount"] == 550_000
+    assert scan["base_amount"] == 550_000 and scan["base_cum_amount"] == 650_000
     assert scan["path"] == "normal" and scan["start_bucket"] == 31
     assert scan["target_rate"] == pytest.approx(0.032)
 
 
 def test_single_bucket_reaching_cumulative_threshold_with_earlier_asks():
     cfg = cfg_of("UST")
-    scan = mode_a_scan(book((0.029, 350_000), (0.030, 450_000), (0.032, 100_000)), cfg)
+    scan = mode_a_scan(book((0.029, 250_000), (0.030, 550_000), (0.032, 100_000)), cfg)
     assert scan["base_bucket"] == 30 and scan["base_trigger"] == "cum"
     assert scan["base_cum_amount"] == 800_000
     assert scan["path"] == "direct" and scan["target_rate"] == pytest.approx(0.030)
 
-    below = mode_a_scan(book((0.029, 349_999), (0.030, 450_000), (0.032, 100_000)), cfg)
+    below = mode_a_scan(book((0.029, 249_999), (0.030, 550_000), (0.032, 100_000)), cfg)
     assert below["base_bucket"] == 30
     assert below["base_trigger"] == "single" and below["path"] == "normal"
     assert below["target_rate"] == pytest.approx(0.032)
 
-    # USD 单桶基础墙为 80 万,恰好 800,000 时同时满足累计条件
+    # USD 单桶 800,000 >= 50 万基础墙,且累计恰好 800,000,同时满足累计条件
     usd = mode_a_scan(book((0.030, 800_000), (0.032, 100_000)), cfg_of("USD"))
     assert usd["base_bucket"] == 30 and usd["base_trigger"] == "cum"
     assert usd["path"] == "direct" and usd["target_rate"] == pytest.approx(0.030)

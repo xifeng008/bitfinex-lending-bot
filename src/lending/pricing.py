@@ -753,7 +753,7 @@ def should_recall_unused_loan(used: bool, loan_rate_pct: float, depth_rate: floa
 DEFAULT_WALL_UNDERCUT_PCT = 0.001
 DEFAULT_SNIPER_PCT = 0.0  # 狙击仓已取消:默认 100% 主仓
 DEFAULT_WALL_BUCKET_STEP_PCT = 0.001
-DEFAULT_WALL_BASE_AMOUNT = 800_000.0
+DEFAULT_WALL_BASE_AMOUNT = 500_000.0  # 2027-01-02:USD、UST 单桶基础墙均为 50 万
 DEFAULT_WALL_CONFIRM_AMOUNT = 600_000.0
 DEFAULT_WALL_CUM_BASE_AMOUNT = 800_000.0  # 2027-01-02:第一阶段从最低利率累计卖盘达此金额,也作为基础墙
 DEFAULT_WALL_DIRECT_FRONT_MIN_AMOUNT = 1_000_000.0  # 第一阶段基础墙 >= 此金额且 >= 保底时,直接以基础墙为目标墙

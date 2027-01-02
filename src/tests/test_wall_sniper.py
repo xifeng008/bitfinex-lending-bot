@@ -166,10 +166,10 @@ def test_config_has_wall_and_sniper_params():
         assert c["wall_undercut_pct"] == 0.001
         assert c["recall_unused_loans"] is False
         assert "wall_threshold_amount" not in c
-    assert USD["wall_base_amount"] == 800000 and USD["wall_confirm_amount"] == 250000
+    assert USD["wall_base_amount"] == 500000 and USD["wall_confirm_amount"] == 250000
     assert USD["wall_direct_front_min_amount"] == 1000000 and UST["wall_direct_front_min_amount"] == 1000000
     assert USD["wall_cum_base_amount"] == 800000 and UST["wall_cum_base_amount"] == 800000
-    assert UST["wall_base_amount"] == 400000 and UST["wall_confirm_amount"] == 250000
+    assert UST["wall_base_amount"] == 500000 and UST["wall_confirm_amount"] == 250000
 
 
 def test_book_fetch_uses_250_levels():
@@ -214,22 +214,24 @@ def test_buckets_sum_across_periods_and_fine_rates_within_bucket():
 
 # ---------------------------------------------------------------- stage 1
 
-def test_stage1_base_wall_thresholds_differ_by_currency():
+def test_stage1_base_wall_threshold_same_for_both_currencies():
+    # 2027-01-02:USD、UST 单桶基础墙均为 50 万
     book = [_row(0.0250, 600_000), _row(0.0270, 100_000), _row(0.0280, 99_000)]  # 累计 < 80 万
-    ust = mode_a_scan(book, UST)
-    assert ust["base_rate"] == pytest.approx(0.025)
-    # UST: 从 0.026 起向上扫,0.027 100k >= 50k → 目标 0.027
-    assert ust["target_rate"] == pytest.approx(0.027) and ust["path"] == "normal"
-    usd = mode_a_scan(book, USD)
-    assert usd["base_bucket"] is None  # 没有任何桶 >= 80 万
-    assert mode_a_target(book, USD) is None
+    for cfg in (UST, USD):
+        scan = mode_a_scan(book, cfg)
+        assert scan["base_rate"] == pytest.approx(0.025)
+        # 从 0.026 起向上扫,0.027 100k >= 50k → 目标 0.027
+        assert scan["target_rate"] == pytest.approx(0.027) and scan["path"] == "normal"
+    small = [_row(0.0250, 450_000), _row(0.0270, 100_000), _row(0.0280, 99_000)]  # 单桶 < 50 万,累计 < 80 万
+    for cfg in (UST, USD):
+        assert mode_a_scan(small, cfg)["base_bucket"] is None
+        assert mode_a_target(small, cfg) is None
 
 
 def test_stage1_base_wall_inclusive_threshold():
-    assert mode_a_scan([_row(0.0250, 400_000)], UST)["base_rate"] == pytest.approx(0.025)
-    assert mode_a_scan([_row(0.0250, 399_999)], UST)["base_bucket"] is None
-    assert mode_a_scan([_row(0.0250, 800_000)], USD)["base_rate"] == pytest.approx(0.025)
-    assert mode_a_scan([_row(0.0250, 799_999)], USD)["base_bucket"] is None
+    for cfg in (UST, USD):
+        assert mode_a_scan([_row(0.0250, 500_000)], cfg)["base_rate"] == pytest.approx(0.025)
+        assert mode_a_scan([_row(0.0250, 499_999)], cfg)["base_bucket"] is None
 
 
 def test_no_base_wall_falls_back_to_mode_b():
@@ -268,14 +270,14 @@ def test_stage2_starts_above_base_and_not_below_floor():
 # ---------------------------------------------------------------- stage 2 thick
 
 USD_THICK = [
-    _row(0.0250, 1_000_000),   # 基础墙(>= 80 万,< 150 万不直接插队)
+    _row(0.0250, 1_000_000),   # 基础墙(>= 50 万,>= 100 万直接插队)
     _row(0.0260, 40_000),      # < 50k,累计 40k < 250k
     _row(0.0270, 40_000),      # < 50k,累计 80k < 250k
     _row(0.0280, 300_000),     # 单桶 >= 50k → 目标 0.028
     _row(0.0300, 200_000),
 ]
 UST_THICK = [
-    _row(0.0250, 900_000),     # 基础墙 (>= 40 万)
+    _row(0.0250, 900_000),     # 基础墙 (>= 50 万)
     _row(0.0260, 40_000),
     _row(0.0270, 30_000),
     _row(0.0280, 200_000),     # 单桶 >= 50k → 目标 0.028
@@ -761,13 +763,13 @@ def test_new_period_tiers():
 # ---------------------------------------------------------------- 新门槛 + 巨型墙直接插队
 
 def test_new_stage_thresholds_ust_and_usd():
-    # UST:基础墙 40 万,第二阶段 0.026 桶 150k >= 50k → 单桶达标
+    # UST:基础墙 50 万,第二阶段 0.026 桶 150k >= 50k → 单桶达标
     ust_book = [_row(0.0250, 500_000), _row(0.0260, 150_000), _row(0.0270, 250_000)]
     scan = mode_a_scan(ust_book, UST)
     assert scan["base_rate"] == pytest.approx(0.025)
     assert scan["path"] == "normal" and scan["target_rate"] == pytest.approx(0.026)
     assert scan["cum_at_target"] == pytest.approx(150_000)
-    # USD:基础墙 80 万,第二阶段 0.026 桶 300k >= 50k → 单桶达标
+    # USD:基础墙 50 万,第二阶段 0.026 桶 300k >= 50k → 单桶达标
     usd_book = [_row(0.0250, 1_000_000), _row(0.0260, 300_000), _row(0.0270, 500_000)]
     scan = mode_a_scan(usd_book, USD)
     assert scan["base_rate"] == pytest.approx(0.025)
@@ -1129,16 +1131,15 @@ def test_1755_config_values():
         assert c["mode_b_min_daily_rate_pct"] == 0.026
         assert c["min_daily_rate_pct"] == 0.026 and c["absolute_min_daily_rate_pct"] == 0.022
         assert c["max_offer_size"] == 1500
-    assert USD["wall_base_amount"] == 800000 and UST["wall_base_amount"] == 400000
+    assert USD["wall_base_amount"] == 500000 and UST["wall_base_amount"] == 500000
     assert USD["wall_confirm_amount"] == 250000 and UST["wall_confirm_amount"] == 250000
     assert USD["ask_depth_target"] == 350000 and UST["ask_depth_target"] == 350000
 
 
 def test_1755_stage1_base_and_direct_1m():
-    assert mode_a_scan([_row(0.0250, 400_000)], UST)["base_rate"] == pytest.approx(0.025)
-    assert mode_a_scan([_row(0.0250, 399_999)], UST)["base_bucket"] is None
-    assert mode_a_scan([_row(0.0250, 800_000)], USD)["base_rate"] == pytest.approx(0.025)
-    assert mode_a_scan([_row(0.0250, 799_999)], USD)["base_bucket"] is None
+    for cfg in (UST, USD):
+        assert mode_a_scan([_row(0.0250, 500_000)], cfg)["base_rate"] == pytest.approx(0.025)
+        assert mode_a_scan([_row(0.0250, 499_999)], cfg)["base_bucket"] is None
     for cfg in (USD, UST):
         s = mode_a_scan([_row(0.0300, 1_500_000), _row(0.0350, 900_000)], cfg)
         assert s["path"] == "direct" and s["target_rate"] == pytest.approx(0.030)
@@ -1284,7 +1285,7 @@ def test_1755_dead_wall_step_down_floor_still_0020():
 # ---------------------------------------------------------------- 第一阶段 0.045% 上限
 
 def test_stage1_base_wall_above_0045_falls_back_to_mode_b():
-    for cfg, base_amt in ((UST, 500_000), (USD, 800_000)):
+    for cfg, base_amt in ((UST, 500_000), (USD, 500_000)):
         # 普通基础墙(< 1M)在 0.046 → 放弃模式 A
         s = mode_a_scan([_row(0.0460, base_amt), _row(0.0500, 900_000)], cfg)
         assert s["target_rate"] is None and s["path"] is None
@@ -1297,13 +1298,14 @@ def test_stage1_base_wall_above_0045_falls_back_to_mode_b():
         s = mode_a_scan([_row(0.0450, 1_000_000)], cfg)
         assert s["path"] == "direct" and s["target_rate"] == pytest.approx(0.045)
         # 0.045 普通基础墙仍进入第二阶段;起点 0.046 超过上限 → 无目标
-        # USD 单桶基础墙与累计门槛均为 80 万,关闭累计规则以单独验证第二阶段
-        stage2_cfg = {**cfg, "wall_cum_base_amount": 0} if cfg is USD else cfg
+        # 单桶 50 万基础墙,关闭累计规则以单独验证第二阶段
+        stage2_cfg = {**cfg, "wall_cum_base_amount": 0}
         s = mode_a_scan([_row(0.0450, base_amt)], stage2_cfg)
         assert s["base_rate"] == pytest.approx(0.045) and s["target_rate"] is None
         assert "高于 0.045%" not in s["reason"]
         if cfg is USD:
-            s = mode_a_scan([_row(0.0450, base_amt)], cfg)
+            # 单桶 800,000 同时达到累计 80 万 → 累计直接插队
+            s = mode_a_scan([_row(0.0450, 800_000)], cfg)
             assert s["path"] == "direct" and s["base_trigger"] == "cum"
             assert s["target_rate"] == pytest.approx(0.045)
 
