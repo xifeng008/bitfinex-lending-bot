@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""看板「挂单深度」:公开资金盘卖盘(出借挂单)按 0.01%/日 分档。
+"""看板「挂单深度」:公开资金盘卖盘(出借挂单)按 0.001%/日 分档。
 
 只读公开接口,不参与挂单策略。
 """
@@ -13,7 +13,7 @@ import requests
 
 BOOK_BASE = "https://api-pub.bitfinex.com/v2/book"
 BOOK_LEN = 250
-BUCKET_PCT = Decimal("0.01")
+BUCKET_PCT = Decimal("0.001")
 MAX_BUCKET_PCT = Decimal("0.06")
 DEPTH_SYMBOLS = {"UST": "fUST", "USD": "fUSD"}
 # 聚合精度会把利率向上取整到固定步长(以日利率% 计):P2 约 0.0001,P3 约 0.001。
@@ -63,7 +63,7 @@ def bucket_asks(levels: list[tuple[float, float]]) -> list[dict]:
     sums: dict[Decimal, float] = {}
     for rate, amount in levels:
         key = bucket_start_pct(rate)
-        # 最高显示 0.06% 档:[0.06%, 0.07%)
+        # 最高显示 0.06% 档:[0.06%, 0.061%)
         if key > MAX_BUCKET_PCT:
             continue
         sums[key] = sums.get(key, 0.0) + amount

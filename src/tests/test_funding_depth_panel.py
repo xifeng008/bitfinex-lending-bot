@@ -1,4 +1,4 @@
-"""看板挂单深度:公开资金盘卖盘按 0.01%/日 分档,写入 data.json 的 funding_depth。"""
+"""看板挂单深度:公开资金盘卖盘按 0.001%/日 分档,写入 data.json 的 funding_depth。"""
 from decimal import Decimal
 from pathlib import Path
 
@@ -21,37 +21,37 @@ def pct(p):
 
 
 def test_bucket_boundaries_follow_example():
-    # 每档含起始,不含起始 +0.01%
+    # 每档含起始,不含起始 +0.001%
     assert float(bucket_start_pct(pct(0.01))) == 0.01
-    assert float(bucket_start_pct(pct(0.012))) == 0.01
-    assert float(bucket_start_pct(pct(0.0199999))) == 0.01
+    assert float(bucket_start_pct(pct(0.012))) == 0.012
+    assert float(bucket_start_pct(pct(0.0199999))) == 0.019
     assert float(bucket_start_pct(pct(0.02))) == 0.02
-    assert float(bucket_start_pct(pct(0.0599999))) == 0.05
+    assert float(bucket_start_pct(pct(0.0599999))) == 0.059
     assert float(bucket_start_pct(pct(0.06))) == 0.06
-    assert float(bucket_start_pct(pct(0.0699999))) == 0.06
-    assert float(bucket_start_pct(pct(0.07))) == 0.07
+    assert float(bucket_start_pct(pct(0.0609999))) == 0.06
+    assert float(bucket_start_pct(pct(0.061))) == 0.061
 
 
 def test_bucket_asks_sums_and_cumulative_low_to_high():
     levels = [
         (pct(0.0205), 100.0),
         (pct(0.0125), 40.0),
-        (pct(0.0159), 60.0),
-        (pct(0.0220), 50.0),
+        (pct(0.0129), 60.0),
+        (pct(0.0209), 50.0),
         (pct(0.0600), 5.0),
-        (pct(0.0699), 10.0),
-        (pct(0.0700), 900.0),
+        (pct(0.0609), 10.0),
+        (pct(0.0610), 900.0),
         (pct(0.1200), 800.0),
     ]
     rows = bucket_asks(levels)
-    assert [r["rate_pct"] for r in rows] == [0.01, 0.02, 0.06]
+    assert [r["rate_pct"] for r in rows] == [0.012, 0.02, 0.06]
     assert [r["amount"] for r in rows] == [100.0, 150.0, 15.0]
     assert [r["cumulative"] for r in rows] == [100.0, 250.0, 265.0]
 
 
-def test_snapshot_total_excludes_offers_from_007_percent():
+def test_snapshot_total_excludes_offers_from_0061_percent():
     def fetch(symbol, precision):
-        return _book([(pct(0.03), 100.0), (pct(0.069), 20.0), (pct(0.07), 1000.0)])
+        return _book([(pct(0.03), 100.0), (pct(0.0609), 20.0), (pct(0.061), 1000.0)])
 
     snap = funding_depth_snapshot(fetch)
     assert snap["max_bucket_pct"] == 0.06
@@ -126,9 +126,9 @@ def test_snapshot_marks_failed_currency_unavailable_and_keeps_other():
         return _book([(pct(0.0331), 1000.0), (pct(0.0338), 500.0)])
 
     snap = funding_depth_snapshot(fetch)
-    assert snap["bucket_pct"] == 0.01
+    assert snap["bucket_pct"] == 0.001
     assert snap["currencies"]["UST"]["ok"] is True
-    assert snap["currencies"]["UST"]["buckets"][0]["rate_pct"] == 0.03
+    assert snap["currencies"]["UST"]["buckets"][0]["rate_pct"] == 0.033
     assert snap["currencies"]["USD"]["ok"] is False
     assert "403" in snap["currencies"]["USD"]["error"]
 
@@ -150,17 +150,20 @@ def test_overview_has_depth_panel_under_frr_card():
     assert side < frr
     assert 'id="depthCard"' not in html
     assert 'class="frr-depth" data-depth-ccy=' in (WEB / "js" / "app.js").read_text(encoding="utf-8")
-    assert "按 0.01%/日 分档" in html
-    assert "每档含起始日利率，不含起始 +0.01%" in html
+    assert "按 0.001%/日 分档" in html
+    assert "每档包含起始利率，不包含起始利率 +0.001%" in html
+    assert "包含 0.060% 及以上、低于 0.061% 的挂单" in html
+    assert "累计和合计不包含 0.061%/日及以上的挂单" in html
     assert "0.004%" not in html
     assert "0.002%" not in html
-    assert "最高显示 0.06% 档" in html
+    assert "最高显示 0.060% 档" in html
     assert 'id="depthGrid"' in html
     for label in ("利率档", "挂单量", "累计"):
         assert label in js
     assert 'const DEPTH_CCYS = ["UST", "USD"]' in js
     assert "renderDepth();" in js
     assert ".depth-scroll" in css and "overflow-y: auto" in css
+    assert "padding-right: 14px" in css
     # 三个标签保持不变,不恢复策略说明框
     assert html.count('class="mod-tab') == 3
     assert "策略说明" not in html

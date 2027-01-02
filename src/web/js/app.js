@@ -847,16 +847,16 @@ function renderMarketCards(d, unit) {
   renderPositionCard(d, unit);
 }
 
-// ===== 挂单深度(USDT / USD 公开资金盘卖盘,按 0.01%/日 分档)=====
+// ===== 挂单深度(USDT / USD 公开资金盘卖盘,按 0.001%/日 分档)=====
 const DEPTH_CCYS = ["UST", "USD"];
 function depthRateLabel(pct) {
-  return Number(pct).toFixed(2) + "%";
+  return Number(pct).toFixed(3) + "%";
 }
 function depthTableHtml(ccy, snap) {
   const head = `<div class="depth-ccy-h">${ccyTag(ccy)}<span>${esc(displayCcy(ccy))} 挂单</span></div>`;
   const rowsAll = snap && Array.isArray(snap.buckets) ? snap.buckets.filter(b => Number(b.rate_pct) <= 0.06) : [];
   if (snap && snap.ok === true && Array.isArray(snap.buckets) && !rowsAll.length) {
-    return `<div class="depth-col" data-ccy="${esc(ccy)}">${head}<div class="depth-empty">0.07%/日以下暂无挂单</div></div>`;
+    return `<div class="depth-col" data-ccy="${esc(ccy)}">${head}<div class="depth-empty">0.061%/日以下暂无挂单</div></div>`;
   }
   if (!snap || snap.ok !== true || !Array.isArray(snap.buckets) || !snap.buckets.length) {
     return `<div class="depth-col" data-ccy="${esc(ccy)}">${head}<div class="depth-empty">深度暂不可用</div></div>`;
