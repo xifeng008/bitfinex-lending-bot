@@ -287,7 +287,7 @@ def _periods(client):
 
 DEPTH_BOOK_USD = [
     _row(0.00028, 300000, 2),
-    _row(0.00031, 600000, 30),   # 累计 90 万 → USD 深度价 0.031
+    _row(0.00031, 390000, 30),   # 累计 69 万 → USD 深度价 0.031
     _row(0.00050, 100000, 120),
     _row(0.00060, -5000000, 30),  # 借款方
 ]
@@ -455,7 +455,7 @@ def test_frr_cap_default_when_field_missing():
 
 
 def test_bot_new_funds_respect_frr_cap():
-    low_book = [_row(0.00030, 900_000)]  # 深度价 0.030;不足 100 万,不触发模式 A 大墙
+    low_book = [_row(0.00030, 799_999)]  # 深度价 0.030;不足累计 80 万,无更高卖盘,走模式 B
     for ccy, cfg in (("USD", USD), ("UST", UST)):
         c = FakeClient(book=low_book, frr=0.000596, available=500)
         run_currency(c, ccy, dict(cfg), dry_run=False, verbose=False)
