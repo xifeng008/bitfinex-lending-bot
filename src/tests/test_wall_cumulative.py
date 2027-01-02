@@ -1,4 +1,4 @@
-"""2027-01-02:模式 A 第一阶段累计卖盘 80 万条件(USD、UST)。"""
+"""2027-01-02:模式 A 第一阶段累计卖盘 60 万条件(USD、UST)。"""
 import copy
 import json
 import time
@@ -37,8 +37,8 @@ def small_cum_book(currency):
     if currency == "USD":
         return book((0.032, 110_000), (0.033, 160_000), (0.034, 164_000),
                     (0.035, 374_000), (0.037, 6_100_000))
-    return book((0.032, 100_000), (0.033, 350_000), (0.034, 200_000),
-                (0.035, 158_000), (0.037, 6_100_000))
+    return book((0.032, 100_000), (0.033, 200_000), (0.034, 200_000),
+                (0.035, 308_000), (0.037, 6_100_000))
 
 
 class FakeClient:
@@ -110,7 +110,7 @@ def clean(monkeypatch):
 
 def test_config_declares_cumulative_threshold_for_both_currencies():
     for currency in ("USD", "UST"):
-        assert CFG_ALL[currency]["wall_cum_base_amount"] == 800_000
+        assert CFG_ALL[currency]["wall_cum_base_amount"] == 600_000
         assert CFG_ALL[currency]["wall_direct_front_min_amount"] == 1_000_000
 
 
@@ -126,24 +126,21 @@ def test_cumulative_direct_front_run_with_default(currency, missing):
     scan = mode_a_scan(b, cfg)
     assert scan["base_bucket"] == 35
     assert scan["base_rate"] == pytest.approx(0.035)
-    assert scan["base_amount"] == pytest.approx(374_000 if currency == "USD" else 158_000)
+    assert scan["base_amount"] == pytest.approx(374_000 if currency == "USD" else 308_000)
     assert scan["base_cum_amount"] == pytest.approx(808_000)
     assert scan["base_trigger"] == "cum"
     assert scan["path"] == "direct"
     assert scan["target_rate"] == pytest.approx(0.035)
     assert scan["cum_at_target"] == pytest.approx(808_000)
-    assert "累计卖盘达 800,000 直接插队" in scan["reason"]
+    assert "累计卖盘达 600,000 直接插队" in scan["reason"]
     assert wall_front_rate(scan["target_rate"], cfg) == pytest.approx(0.034)
 
 
 @currencies
 def test_below_threshold_continues_and_exact_threshold_triggers(currency):
     cfg = cfg_of(currency)
-    # 补足到 799,999,每桶都小于该币种单桶门槛
-    if currency == "USD":
-        levels = [(0.032, 400_000), (0.034, 300_000), (0.035, 99_999)]
-    else:
-        levels = [(0.032, 350_000), (0.034, 350_000), (0.035, 99_999)]
+    # 补足到 599,999,每桶都小于单桶门槛 50 万
+    levels = [(0.032, 300_000), (0.034, 200_000), (0.035, 99_999)]
     scan = mode_a_scan(book(*levels, (0.037, 6_100_000)), cfg)
     assert scan["base_bucket"] == 37 and scan["base_trigger"] == "single"
     assert scan["target_rate"] == pytest.approx(0.037) and scan["path"] == "direct"
@@ -156,7 +153,7 @@ def test_below_threshold_continues_and_exact_threshold_triggers(currency):
         hit_levels = levels[:-1] + [(0.035, last)]
         hit = mode_a_scan(book(*hit_levels, (0.037, 6_100_000)), cfg)
         assert hit["base_bucket"] == 35 and hit["base_trigger"] == "cum"
-        assert hit["base_cum_amount"] == pytest.approx(700_000 + last)
+        assert hit["base_cum_amount"] == pytest.approx(500_000 + last)
         assert hit["path"] == "direct"
         assert hit["target_rate"] == pytest.approx(0.035)
         assert wall_front_rate(hit["target_rate"], cfg) == pytest.approx(0.034)
@@ -169,10 +166,10 @@ def test_below_threshold_continues_and_exact_threshold_triggers(currency):
 def test_cumulative_below_floor_does_not_break_floor(currency):
     cfg = cfg_of(currency)
     low = [(0.015, 400_000), (0.018, 400_000)] if currency == "USD" else [
-        (0.015, 300_000), (0.017, 300_000), (0.018, 200_000)]
+        (0.015, 200_000), (0.017, 200_000), (0.018, 200_000)]
     scan = mode_a_scan(book(*low, (0.025, 30_000), (0.026, 60_000)), cfg)
     assert scan["base_bucket"] == 18
-    assert scan["base_cum_amount"] == pytest.approx(800_000)
+    assert scan["base_cum_amount"] == pytest.approx(800_000 if currency == "USD" else 600_000)
     assert scan["base_trigger"] == "cum"
     assert scan["path"] == "normal"
     assert scan["start_bucket"] == 26
@@ -184,7 +181,7 @@ def test_cumulative_below_floor_does_not_break_floor(currency):
     assert only_low["start_bucket"] == 26 and only_low["target_rate"] is None
 
     # 累计跨越保底:低利率卖盘也计入,正好在 0.026% 达标
-    at_floor = mode_a_scan(book((0.020, 300_000), (0.024, 300_000), (0.025, 100_000), (0.026, 100_000)), cfg)
+    at_floor = mode_a_scan(book((0.020, 200_000), (0.024, 200_000), (0.025, 100_000), (0.026, 100_000)), cfg)
     assert at_floor["base_bucket"] == 26 and at_floor["path"] == "direct"
     assert wall_front_rate(at_floor["target_rate"], cfg) == pytest.approx(0.026)
 
@@ -192,7 +189,7 @@ def test_cumulative_below_floor_does_not_break_floor(currency):
 @currencies
 def test_cumulative_above_cap_falls_back_to_mode_b(currency):
     cfg = cfg_of(currency)
-    low = [(0.030, 300_000), (0.040, 300_000), (0.045, 100_000)]
+    low = [(0.030, 200_000), (0.040, 200_000), (0.045, 100_000)]
     b = book(*low, (0.046, 100_000))
     scan = mode_a_scan(b, cfg)
     assert scan["base_bucket"] == 46 and scan["base_trigger"] == "cum"
@@ -205,22 +202,22 @@ def test_cumulative_above_cap_falls_back_to_mode_b(currency):
     assert wall_front_rate(at_cap["target_rate"], cfg) == pytest.approx(0.044)
 
 
-def test_ust_single_bucket_with_cumulative_below_800k_goes_to_stage2():
-    scan = mode_a_scan(book((0.029, 100_000), (0.030, 550_000), (0.032, 100_000)), cfg_of("UST"))
+def test_ust_single_bucket_with_cumulative_below_600k_goes_to_stage2():
+    scan = mode_a_scan(book((0.029, 40_000), (0.030, 550_000), (0.032, 100_000)), cfg_of("UST"))
     assert scan["base_bucket"] == 30 and scan["base_trigger"] == "single"
-    assert scan["base_amount"] == 550_000 and scan["base_cum_amount"] == 650_000
+    assert scan["base_amount"] == 550_000 and scan["base_cum_amount"] == 590_000
     assert scan["path"] == "normal" and scan["start_bucket"] == 31
     assert scan["target_rate"] == pytest.approx(0.032)
 
 
 def test_single_bucket_reaching_cumulative_threshold_with_earlier_asks():
     cfg = cfg_of("UST")
-    scan = mode_a_scan(book((0.029, 250_000), (0.030, 550_000), (0.032, 100_000)), cfg)
+    scan = mode_a_scan(book((0.029, 50_000), (0.030, 550_000), (0.032, 100_000)), cfg)
     assert scan["base_bucket"] == 30 and scan["base_trigger"] == "cum"
-    assert scan["base_cum_amount"] == 800_000
+    assert scan["base_cum_amount"] == 600_000
     assert scan["path"] == "direct" and scan["target_rate"] == pytest.approx(0.030)
 
-    below = mode_a_scan(book((0.029, 249_999), (0.030, 550_000), (0.032, 100_000)), cfg)
+    below = mode_a_scan(book((0.029, 49_999), (0.030, 550_000), (0.032, 100_000)), cfg)
     assert below["base_bucket"] == 30
     assert below["base_trigger"] == "single" and below["path"] == "normal"
     assert below["target_rate"] == pytest.approx(0.032)
@@ -229,7 +226,7 @@ def test_single_bucket_reaching_cumulative_threshold_with_earlier_asks():
     usd = mode_a_scan(book((0.030, 800_000), (0.032, 100_000)), cfg_of("USD"))
     assert usd["base_bucket"] == 30 and usd["base_trigger"] == "cum"
     assert usd["path"] == "direct" and usd["target_rate"] == pytest.approx(0.030)
-    assert "累计卖盘达 800,000 直接插队" in usd["reason"]
+    assert "累计卖盘达 600,000 直接插队" in usd["reason"]
 
 
 @currencies
@@ -294,7 +291,7 @@ def test_bot_logs_cumulative_and_replaces_existing_offer(currency, age_min, expe
     run_currency(c, currency, cfg_of(currency), dry_run=False, verbose=False)
     out = capsys.readouterr().out
     assert "累计卖盘触发(从最低利率累计至该桶 808,000" in out
-    assert "累计卖盘达 800,000 直接插队" in out
+    assert "累计卖盘达 600,000 直接插队" in out
     if expected_replace:
         assert c.cancelled == [1]
         rates = [round(float(s["rate"]) * 100, 7) for s in c.submitted]

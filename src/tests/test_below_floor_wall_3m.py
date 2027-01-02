@@ -165,7 +165,7 @@ def test_when_big_wall_gone_offer_below_hard_floor_returns_to_normal_floor():
 
 def test_floors_still_apply_when_exception_off():
     now = time.time() * 1000
-    no_wall = [_row(0.0250, 60_000), _row(0.0280, 300_000), _row(0.0330, 300_000)]
+    no_wall = [_row(0.0250, 60_000), _row(0.0280, 300_000), _row(0.0330, 200_000)]
     c = FakeClient(offers=[_offer(1, 0.020, 30, now, period=2)], book=no_wall, available=0.0)
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
     assert _live(c) == [(pytest.approx(0.026), 2)]

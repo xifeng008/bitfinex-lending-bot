@@ -23,7 +23,7 @@ UST = dict(CFG["UST"])
 LADDER = [pytest.approx(0.026), pytest.approx(0.027), pytest.approx(0.028)]
 
 
-NO_WALL = [_row(0.0250, 60_000), _row(0.0280, 300_000), _row(0.0330, 300_000)]  # 模式 B,起挂 0.035
+NO_WALL = [_row(0.0250, 60_000), _row(0.0280, 300_000), _row(0.0330, 200_000)]  # 模式 B,起挂 0.035
 
 
 @pytest.fixture(autouse=True)
