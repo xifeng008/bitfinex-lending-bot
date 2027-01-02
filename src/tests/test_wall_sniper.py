@@ -968,21 +968,21 @@ def test_wall_front_p2_vs_p3_rounding_compensation():
         assert wall_front_rate(0.0200, cfg) == pytest.approx(0.0260)
 
 
-def test_bot_p2_wall_0040_places_at_00399():
-    book = [_row(0.0400, 5_000_000)]  # P2 巨型墙 0.040%
+def test_bot_p2_wall_0031_places_at_0030():
+    book = [_row(0.0310, 5_000_000)]  # P2 巨型墙 0.031%
     c = FakeClient(book=book, frr=0.00036, available=1000)
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
     assert not any("/P3" in p for p in c.book_paths)
-    assert len(_rates(c)) == 3 and assert_scattered(_rates(c), 0.0390) is None
+    assert len(_rates(c)) == 3 and assert_scattered(_rates(c), 0.0300) is None
 
 
-def test_bot_p3_wall_0040_places_at_00389(capsys):
+def test_bot_p3_wall_0031_places_at_0029(capsys):
     c = FakeClient(book=_truncated_p2_no_wall(), frr=0.00036, available=1000)
-    c.book_p3 = [_row(0.0400, 5_000_000)]  # 真实 0.0395% 墙在 P3 显示为 0.040%
+    c.book_p3 = [_row(0.0310, 5_000_000)]  # 真实 0.0305% 墙在 P3 显示为 0.031%
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
     out = capsys.readouterr().out
     assert "P3 向上取整补偿 -0.0010%/日" in out
-    assert len(_rates(c)) == 3 and assert_scattered(_rates(c), 0.0380) is None
+    assert len(_rates(c)) == 3 and assert_scattered(_rates(c), 0.0290) is None
 
 
 def test_bot_p3_wall_front_clamped_to_floor():
@@ -1022,7 +1022,7 @@ def test_mode_b_truncated_p2_with_250k_uses_p3_depth(currency, capsys):
 
 # ---------------------------------------------------------------- 80 分钟死墙超时:从当前利率直接降价,不夹深度价
 
-MEGA_WALL_0039 = [_row(0.0390, 89_000_000)]  # 巨型墙在 1.5M 深度内 → 深度价 0.039
+MEGA_WALL_0039 = [_row(0.0310, 500_000), _row(0.0390, 89_000_000)]  # 第一阶段基础墙 0.031% → 第二阶段目标墙 0.039%
 
 
 def _live_rates(client):
@@ -1051,7 +1051,7 @@ def test_dead_wall_timeout_steps_down_from_current_rate_not_depth(capsys):
     c = FakeClient(offers=[_offer(1, 0.0380, 81, now)], book=MEGA_WALL_0039, frr=0.00039)
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
     assert c.cancelled == [1]
-    assert _live_rates(c) == [pytest.approx(0.0372)]  # 0.0380 - 0.0008,不是深度价 0.039 或 0.032
+    assert _live_rates(c) == [pytest.approx(0.0372)]  # 0.0380 - 0.0008,不是深度价 0.031 或 0.032
     assert _live_periods(c) == [120]
     assert bot.DEAD_WALL_FRONT["USD"] == pytest.approx(0.0380)
     assert "死墙超时释放,从当前利率直接降价" in capsys.readouterr().out
@@ -1068,7 +1068,7 @@ def test_dead_wall_followup_steps_every_30_minutes_without_bounce_or_depth_clamp
     c.offers = [_offer(nid, 0.0372, 16, time.time() * 1000)]
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
     assert c.cancelled == [] and _live_rates(c) == [pytest.approx(0.0372)]
-    # 31 分钟后:再降 0.0008,深度价 0.039 不阻挡
+    # 31 分钟后:再降 0.0008,深度价 0.031 不阻挡
     c.submitted.clear(); c.cancelled.clear(); _reset_offer_state()
     c.offers = [_offer(nid, 0.0372, 31, time.time() * 1000)]
     run_currency(c, "USD", dict(USD), dry_run=False, verbose=False)
@@ -1123,6 +1123,7 @@ def test_1755_config_values():
         assert c["wall_direct_front_min_amount"] == 1000000
         assert c["wall_undercut_pct"] == 0.001
         assert c["wall_target_min_amount"] == 50000
+        assert c["wall_stage1_max_rate_pct"] == 0.031
         assert c["wall_stage2_max_rate_pct"] == 0.045
         assert c["wall_vacuum_max_amount"] == 20000
         assert c["mode_b_low_depth_threshold_pct"] == 0.035
@@ -1173,7 +1174,7 @@ def test_direct_front_1m_boundary_keeps_below_floor_rule():
         bare.pop("wall_direct_front_min_amount")
         bare.pop("wall_below_floor_fill_amount", None)
         for cfg in (base_cfg, bare):
-            for rate in (0.026, 0.030, 0.045):
+            for rate in (0.026, 0.030, 0.031):
                 s = mode_a_scan([_row(rate, 1_000_000)], cfg)
                 assert s["path"] == "direct" and s["target_rate"] == pytest.approx(rate)
             s = mode_a_scan([_row(0.0300, 1_179_289), _row(0.0320, 284_122)], cfg)
@@ -1282,40 +1283,39 @@ def test_1755_dead_wall_step_down_floor_still_0020():
     assert dead_wall_step_target(0.0200, 31, USD) == pytest.approx(0.0260)
 
 
-# ---------------------------------------------------------------- 第一阶段 0.045% 上限
+# ---------------------------------------------------------------- 第一阶段 0.031% 上限
 
-def test_stage1_base_wall_above_0045_falls_back_to_mode_b():
+def test_stage1_base_wall_above_0031_falls_back_to_mode_b():
     for cfg, base_amt in ((UST, 500_000), (USD, 500_000)):
-        # 普通基础墙(< 1M)在 0.046 → 放弃模式 A
-        s = mode_a_scan([_row(0.0460, base_amt), _row(0.0500, 900_000)], cfg)
+        # 普通基础墙(< 1M)在 0.032 → 放弃模式 A
+        s = mode_a_scan([_row(0.0320, base_amt), _row(0.0500, 900_000)], cfg)
         assert s["target_rate"] is None and s["path"] is None
-        assert "高于 0.045%" in s["reason"]
+        assert "高于 0.031%" in s["reason"]
         # 巨型墙 >= 1M 在 0.062 → 不直接插队,放弃模式 A
         s = mode_a_scan([_row(0.0300, 10_000), _row(0.0620, 23_500_000)], cfg)
         assert s["target_rate"] is None and s["path"] is None
         assert s["base_rate"] == pytest.approx(0.062)
-        # 0.045 本身仍可用:巨型墙直接插队
-        s = mode_a_scan([_row(0.0450, 1_000_000)], cfg)
-        assert s["path"] == "direct" and s["target_rate"] == pytest.approx(0.045)
-        # 0.045 普通基础墙仍进入第二阶段;起点 0.046 超过上限 → 无目标
-        # 单桶 50 万基础墙,关闭累计规则以单独验证第二阶段
+        # 0.031 本身仍可用:巨型墙直接插队
+        s = mode_a_scan([_row(0.0310, 1_000_000)], cfg)
+        assert s["path"] == "direct" and s["target_rate"] == pytest.approx(0.031)
+        # 0.031 普通基础墙仍进入第二阶段
         stage2_cfg = {**cfg, "wall_cum_base_amount": 0}
-        s = mode_a_scan([_row(0.0450, base_amt)], stage2_cfg)
-        assert s["base_rate"] == pytest.approx(0.045) and s["target_rate"] is None
-        assert "高于 0.045%" not in s["reason"]
+        s = mode_a_scan([_row(0.0310, base_amt)], stage2_cfg)
+        assert s["base_rate"] == pytest.approx(0.031) and s["target_rate"] is None
+        assert "高于 0.031%" not in s["reason"]
         if cfg is USD:
-            # 单桶 800,000 同时达到累计 80 万 → 累计直接插队
-            s = mode_a_scan([_row(0.0450, 800_000)], cfg)
+            # 单桶 800,000 同时达到累计 60 万 → 累计直接插队
+            s = mode_a_scan([_row(0.0310, 800_000)], cfg)
             assert s["path"] == "direct" and s["base_trigger"] == "cum"
-            assert s["target_rate"] == pytest.approx(0.045)
+            assert s["target_rate"] == pytest.approx(0.031)
 
 
-def test_stage1_direct_front_run_at_or_below_0045_still_works():
+def test_stage1_direct_front_run_at_or_below_0031_still_works():
     for cfg in (UST, USD):
-        s = mode_a_scan([_row(0.0390, 90_000_000)], cfg)
-        assert s["path"] == "direct" and s["target_rate"] == pytest.approx(0.039)
-        s = mode_a_scan([_row(0.0440, 2_000_000)], cfg)
-        assert s["path"] == "direct" and s["target_rate"] == pytest.approx(0.044)
+        s = mode_a_scan([_row(0.0290, 90_000_000)], cfg)
+        assert s["path"] == "direct" and s["target_rate"] == pytest.approx(0.029)
+        s = mode_a_scan([_row(0.0300, 2_000_000)], cfg)
+        assert s["path"] == "direct" and s["target_rate"] == pytest.approx(0.030)
 
 
 # ---------------------------------------------------------------- 模式 B 起挂封顶 0.050 + 降价不夹深度价

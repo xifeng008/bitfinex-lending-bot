@@ -35,10 +35,10 @@ def book(*levels):
 def small_cum_book(currency):
     # USD、UST 单桶基础墙均为 50 万;两种币都用小于 50 万的桶来单独测试累计条件。
     if currency == "USD":
-        return book((0.032, 110_000), (0.033, 160_000), (0.034, 164_000),
-                    (0.035, 374_000), (0.037, 6_100_000))
-    return book((0.032, 100_000), (0.033, 200_000), (0.034, 200_000),
-                (0.035, 308_000), (0.037, 6_100_000))
+        return book((0.028, 110_000), (0.029, 160_000), (0.030, 164_000),
+                    (0.031, 374_000), (0.033, 6_100_000))
+    return book((0.028, 100_000), (0.029, 200_000), (0.030, 200_000),
+                (0.031, 308_000), (0.033, 6_100_000))
 
 
 class FakeClient:
@@ -124,42 +124,42 @@ def test_cumulative_direct_front_run_with_default(currency, missing):
         cfg["wall_cum_base_amount"] = missing
     b = list(reversed(small_cum_book(currency)))  # 与订单簿输入顺序无关
     scan = mode_a_scan(b, cfg)
-    assert scan["base_bucket"] == 35
-    assert scan["base_rate"] == pytest.approx(0.035)
+    assert scan["base_bucket"] == 31
+    assert scan["base_rate"] == pytest.approx(0.031)
     assert scan["base_amount"] == pytest.approx(374_000 if currency == "USD" else 308_000)
     assert scan["base_cum_amount"] == pytest.approx(808_000)
     assert scan["base_trigger"] == "cum"
     assert scan["path"] == "direct"
-    assert scan["target_rate"] == pytest.approx(0.035)
+    assert scan["target_rate"] == pytest.approx(0.031)
     assert scan["cum_at_target"] == pytest.approx(808_000)
     assert "累计卖盘达 600,000 直接插队" in scan["reason"]
-    assert wall_front_rate(scan["target_rate"], cfg) == pytest.approx(0.034)
+    assert wall_front_rate(scan["target_rate"], cfg) == pytest.approx(0.030)
 
 
 @currencies
 def test_below_threshold_continues_and_exact_threshold_triggers(currency):
     cfg = cfg_of(currency)
     # 补足到 599,999,每桶都小于单桶门槛 50 万
-    levels = [(0.032, 300_000), (0.034, 200_000), (0.035, 99_999)]
-    scan = mode_a_scan(book(*levels, (0.037, 6_100_000)), cfg)
-    assert scan["base_bucket"] == 37 and scan["base_trigger"] == "single"
-    assert scan["target_rate"] == pytest.approx(0.037) and scan["path"] == "direct"
-    assert wall_front_rate(scan["target_rate"], cfg) == pytest.approx(0.036)
+    levels = [(0.027, 300_000), (0.028, 200_000), (0.029, 99_999)]
+    scan = mode_a_scan(book(*levels, (0.031, 6_100_000)), cfg)
+    assert scan["base_bucket"] == 31 and scan["base_trigger"] == "single"
+    assert scan["target_rate"] == pytest.approx(0.031) and scan["path"] == "direct"
+    assert wall_front_rate(scan["target_rate"], cfg) == pytest.approx(0.030)
 
-    none = mode_a_scan(book(*levels, (0.030, -5_000_000)), cfg)
+    none = mode_a_scan(book(*levels, (0.026, -5_000_000)), cfg)
     assert none["base_bucket"] is None and none["target_rate"] is None
 
     for last in (100_000, 100_001, 200_000):
-        hit_levels = levels[:-1] + [(0.035, last)]
-        hit = mode_a_scan(book(*hit_levels, (0.037, 6_100_000)), cfg)
-        assert hit["base_bucket"] == 35 and hit["base_trigger"] == "cum"
+        hit_levels = levels[:-1] + [(0.029, last)]
+        hit = mode_a_scan(book(*hit_levels, (0.031, 6_100_000)), cfg)
+        assert hit["base_bucket"] == 29 and hit["base_trigger"] == "cum"
         assert hit["base_cum_amount"] == pytest.approx(500_000 + last)
         assert hit["path"] == "direct"
-        assert hit["target_rate"] == pytest.approx(0.035)
-        assert wall_front_rate(hit["target_rate"], cfg) == pytest.approx(0.034)
+        assert hit["target_rate"] == pytest.approx(0.029)
+        assert wall_front_rate(hit["target_rate"], cfg) == pytest.approx(0.028)
 
-    later = mode_a_scan(book(*levels, (0.036, 5_000), (0.038, 6_100_000)), cfg)
-    assert later["base_bucket"] == 36 and later["base_trigger"] == "cum"
+    later = mode_a_scan(book(*levels, (0.030, 5_000), (0.033, 6_100_000)), cfg)
+    assert later["base_bucket"] == 30 and later["base_trigger"] == "cum"
 
 
 @currencies
@@ -189,17 +189,17 @@ def test_cumulative_below_floor_does_not_break_floor(currency):
 @currencies
 def test_cumulative_above_cap_falls_back_to_mode_b(currency):
     cfg = cfg_of(currency)
-    low = [(0.030, 200_000), (0.040, 200_000), (0.045, 100_000)]
-    b = book(*low, (0.046, 100_000))
+    low = [(0.029, 200_000), (0.030, 200_000), (0.031, 100_000)]
+    b = book(*low, (0.032, 100_000))
     scan = mode_a_scan(b, cfg)
-    assert scan["base_bucket"] == 46 and scan["base_trigger"] == "cum"
+    assert scan["base_bucket"] == 32 and scan["base_trigger"] == "cum"
     assert scan["target_rate"] is None and scan["path"] is None
     assert "上限" in scan["reason"]
     assert mode_a_target(b, cfg) is None
 
-    at_cap = mode_a_scan(book(*low[:2], (0.045, 190_000), (0.0455, 10_000)), cfg)
-    assert at_cap["base_bucket"] == 45 and at_cap["path"] == "direct"
-    assert wall_front_rate(at_cap["target_rate"], cfg) == pytest.approx(0.044)
+    at_cap = mode_a_scan(book(*low[:2], (0.031, 190_000), (0.0315, 10_000)), cfg)
+    assert at_cap["base_bucket"] == 31 and at_cap["path"] == "direct"
+    assert wall_front_rate(at_cap["target_rate"], cfg) == pytest.approx(0.030)
 
 
 def test_ust_single_bucket_with_cumulative_below_600k_goes_to_stage2():
@@ -259,8 +259,9 @@ def test_below_floor_fill_still_requires_single_bucket_over_1_5m(currency):
 @pytest.mark.parametrize("disabled", [0, -1])
 def test_disable_and_custom_cumulative_threshold(currency, disabled):
     b = small_cum_book(currency)
-    off = mode_a_scan(b, cfg_of(currency, wall_cum_base_amount=disabled))
-    assert off["base_bucket"] == 37 and off["target_rate"] == pytest.approx(0.037)
+    disabled_book = book((0.028, 200_000), (0.029, 200_000), (0.030, 200_000), (0.031, 1_000_000))
+    off = mode_a_scan(disabled_book, cfg_of(currency, wall_cum_base_amount=disabled))
+    assert off["base_bucket"] == 31 and off["target_rate"] == pytest.approx(0.031)
 
     custom = mode_a_scan(book((0.030, 300_000), (0.031, 300_000)), cfg_of(currency, wall_cum_base_amount=600_000))
     assert custom["base_bucket"] == 31 and custom["path"] == "direct"
@@ -278,7 +279,7 @@ def test_bot_logs_cumulative_and_replaces_existing_offer(currency, age_min, expe
     offer[0] = 1
     offer[2] = now - age_min * 60_000
     offer[4] = 500.0
-    offer[14] = 0.00036
+    offer[14] = 0.00032
     offer[15] = 120
     credit = [None] * 22
     credit[0] = 99
@@ -296,7 +297,7 @@ def test_bot_logs_cumulative_and_replaces_existing_offer(currency, age_min, expe
         assert c.cancelled == [1]
         rates = [round(float(s["rate"]) * 100, 7) for s in c.submitted]
         assert rates
-        assert_scattered(rates, 0.034)
+        assert_scattered(rates, 0.030)
     else:
         assert c.cancelled == []
         assert c.submitted == []

@@ -663,7 +663,8 @@ def run_currency(client: Bitfinex, currency: str, cfg: dict, dry_run: bool,
             log(f"{currency}: 深度参考价:P2 截断且累计不足 {depth_target:,.0f},P3 取不到,沿用 P2")
     depth_rate = (ask_depth_rate_from_book(depth_book, depth_target)
                   if depth_book is not None and depth_target > 0 else None)
-    # 模式 A(升级版):0.001% 分桶 → 第一阶段找最近基础墙 → 第二阶段向上累计/真空区找目标墙。
+    # 模式 A(升级版):0.001% 分桶 → 第一阶段找最近基础墙(基础墙上限 0.031%,含;高于则走模式 B)
+    # → 第二阶段向上累计/真空区找目标墙(最高扫描到 0.045%,含)。
     scan = mode_a_scan(book_raw, cfg) if book_raw is not None else None
     wall = (scan["target_rate"], scan) if scan is not None and scan["target_rate"] is not None else None
     # 模式 A 的 P3 自动补扫:P2 卖盘满 250 档被截断、且 P2 上没找到目标墙时,改用更粗的 P3 再扫一次。
