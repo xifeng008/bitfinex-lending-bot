@@ -150,20 +150,21 @@ def test_overview_has_depth_panel_under_frr_card():
     assert side < frr
     assert 'id="depthCard"' not in html
     assert 'class="frr-depth" data-depth-ccy=' in (WEB / "js" / "app.js").read_text(encoding="utf-8")
-    assert "按 0.001%/日 分档" in html
-    assert "每档包含起始利率，不包含起始利率 +0.001%" in html
-    assert "包含 0.060% 及以上、低于 0.061% 的挂单" in html
-    assert "累计和合计不包含 0.061%/日及以上的挂单" in html
+    assert 'class="depth-sub"' not in html
+    assert "出借挂单（卖盘）按" not in html
+    assert "按 0.001%/日 分档" in js
     assert "0.004%" not in html
     assert "0.002%" not in html
-    assert "最高显示 0.060% 档" in html
     assert 'id="depthGrid"' in html
     for label in ("利率档", "挂单量", "累计"):
         assert label in js
     assert 'const DEPTH_CCYS = ["UST", "USD"]' in js
     assert "renderDepth();" in js
     assert ".depth-scroll" in css and "overflow-y: auto" in css
-    assert "padding-right: 14px" in css
+    assert "scrollbar-width: none" in css
+    assert ".depth-scroll::-webkit-scrollbar { display: none;" in css
+    assert ".ov-side > #frrCard" in css
+    assert "position: absolute; inset: 0;" in css
     # 三个标签保持不变,不恢复策略说明框
     assert html.count('class="mod-tab') == 3
     assert "策略说明" not in html
@@ -181,3 +182,18 @@ def test_frr_card_hides_offer_idle_and_available_rows():
     assert "frrAmount" not in html and "frrAmount" not in js
     for label in ("在贷加权", "相对 FRR", "在贷金额"):
         assert f"<dt>{label}</dt>" in compare
+
+
+def test_published_assets_use_content_versions(monkeypatch, tmp_path):
+    import hashlib
+    from lending import publish
+
+    out = tmp_path / "dashboard"
+    monkeypatch.setattr(publish, "DASHBOARD", out)
+    publish.sync_pages_assets()
+    html = (out / "index.html").read_text(encoding="utf-8")
+    for asset in ("css/app.css", "js/app.js"):
+        version = hashlib.sha256((out / asset).read_bytes()).hexdigest()[:12]
+        assert f'"{asset}?v={version}"' in html
+    publish.sync_pages_assets()
+    assert (out / "index.html").read_text(encoding="utf-8") == html

@@ -874,7 +874,7 @@ function depthTableHtml(ccy, snap) {
   }).join("");
   const total = Number(rows[rows.length - 1].cumulative) || 0;
   return `<div class="depth-col" data-ccy="${esc(ccy)}">${head}
-    <div class="depth-scroll">
+    <div class="depth-scroll" tabindex="0">
       <table class="depth-table">
         <thead><tr><th>利率档</th><th>挂单量</th><th>累计</th></tr></thead>
         <tbody>${body}</tbody>

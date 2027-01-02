@@ -768,15 +768,16 @@ body[data-mtab="earnings"] .mod-pane:not([data-mod="earnings"]) {
 }
 
 /* ===== 挂单深度 ===== */
-.depth-sub { color: var(--muted); font-size: 11.5px; line-height: 1.45; margin-top: 10px; }
 .depth-fallback { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
 .depth-fallback[hidden] { display: none; }
 .depth-col { background: var(--surface-inset); border: 1px solid var(--line); border-radius: 14px; padding: 10px 10px 8px; min-width: 0; }
 .frr-depth .depth-col { background: transparent; border: 0; border-top: 1px solid var(--line); border-radius: 0; margin-top: 10px; padding: 10px 0 0; }
 .depth-ccy-h { display: flex; align-items: center; gap: 6px; color: var(--text-soft); font-size: 12.5px; font-weight: 700; margin-bottom: 6px; }
-.depth-scroll { box-sizing: border-box; max-height: 280px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; padding-right: 14px; }
+.depth-scroll { box-sizing: border-box; max-height: 280px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; -ms-overflow-style: none; -webkit-overflow-scrolling: touch; padding-right: 4px; }
+.depth-scroll::-webkit-scrollbar { display: none; width: 0; height: 0; }
+.depth-scroll:focus-visible { outline: 2px solid var(--mint-border); outline-offset: -2px; border-radius: 4px; }
 .depth-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-.depth-table th { position: sticky; top: 0; background: var(--surface-inset); text-align: right; color: var(--muted); font-size: 11px; font-weight: 600; padding: 2px 0 6px; white-space: nowrap; }
+.depth-table th { position: sticky; top: 0; z-index: 2; background: var(--surface-inset); text-align: right; color: var(--muted); font-size: 11px; font-weight: 600; padding: 2px 0 6px; white-space: nowrap; }
 .depth-table th:first-child, .depth-table td:first-child { text-align: left; }
 .depth-table td { text-align: right; padding: 5px 0 5px 6px; border-top: 1px solid var(--line); font-size: 12px; white-space: nowrap; color: var(--text); }
 .depth-table td:first-child { padding-left: 0; }
@@ -784,7 +785,7 @@ body[data-mtab="earnings"] .mod-pane:not([data-mod="earnings"]) {
 .depth-rate span { position: relative; }
 .depth-bar { position: absolute; left: 0; top: 3px; bottom: 3px; border-radius: 4px; background: var(--mint-dim); pointer-events: none; }
 .depth-col[data-ccy="USD"] .depth-bar { background: var(--sky-dim); }
-.depth-foot { padding-right: 14px; display: flex; justify-content: space-between; gap: 6px; margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); color: var(--muted); font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.depth-foot { padding-right: 4px; display: flex; justify-content: space-between; gap: 6px; margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); color: var(--muted); font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .depth-foot span:last-child { color: var(--text); }
 .depth-empty { color: var(--muted); font-size: 12px; text-align: center; padding: 18px 0; }
 @media (max-width: 480px) {
@@ -812,6 +813,21 @@ body[data-mtab="earnings"] .mod-pane:not([data-mod="earnings"]) {
   #frrCard .frr-cmp { display: flex; flex-direction: column; min-height: 0; }
   #frrCard .frr-depth { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; }
   #frrCard .depth-col { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; }
-  #frrCard .depth-scroll { flex: 0 1 auto; min-height: 0; max-height: none; overflow-x: hidden; overflow-y: auto; }
-  #frrCard .depth-ccy-h, #frrCard .depth-foot, #frrCard .depth-sub { flex-shrink: 0; }
+  #frrCard .depth-scroll { flex: 1 1 0; min-height: 0; max-height: none; overflow-x: hidden; overflow-y: auto; }
+  #frrCard .depth-ccy-h, #frrCard .depth-foot { flex-shrink: 0; }
+}
+
+/* 较窄的桌面宽度：缩小深度表格字号和内边距，避免累计金额被截断 */
+@media (min-width: 960px) and (max-width: 1180px) {
+  .ov-side > #frrCard { padding-left: 14px; padding-right: 14px; }
+  #frrCard .frr-cmp-grid, #frrCard .depth-fallback { gap: 8px; }
+  #frrCard .frr-cmp, #frrCard .depth-fallback .depth-col { padding-left: 8px; padding-right: 8px; }
+  #frrCard .depth-scroll, #frrCard .depth-foot { padding-right: 2px; }
+  #frrCard .depth-table td { font-size: 11px; padding-left: 3px; }
+  #frrCard .depth-table th { font-size: 10.5px; }
+  #frrCard .depth-table td:first-child { padding-left: 0; }
+}
+@media (min-width: 960px) and (max-width: 1040px) {
+  #frrCard .depth-table td { font-size: 10px; padding-left: 2px; letter-spacing: -0.2px; }
+  #frrCard .depth-table td:first-child { padding-left: 0; }
 }

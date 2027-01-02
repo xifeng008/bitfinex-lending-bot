@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import hashlib
 import json
 import shutil
 import os
@@ -85,6 +86,17 @@ def sync_pages_assets() -> None:
         dest = DASHBOARD / src.relative_to(WEB_SRC)
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dest)
+    # GitHub Pages 的静态资源会被浏览器缓存 10 分钟;内容变化时换新 URL,
+    # 避免新 HTML 搭配浏览器里的旧 CSS / JS。
+    index = DASHBOARD / "index.html"
+    if index.is_file():
+        html = index.read_text(encoding="utf-8")
+        for asset in ("css/app.css", "js/app.js"):
+            path = DASHBOARD / asset
+            if path.is_file():
+                version = hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+                html = html.replace(f'"{asset}"', f'"{asset}?v={version}"')
+        index.write_text(html, encoding="utf-8")
 
 
 def live_slot_name(ms: int) -> str:
